@@ -40,7 +40,7 @@ from core.scanner import (
     MAX_HEADER_SIZE,
     READ_BLOCK_SIZE,
 )
-from core.carver import FileCarver, SLIDE_KEEP_BYTES, CarvedFile
+from core.carver import FileCarver, SLIDE_KEEP_BYTES, CarvedFile, _SIGNATURES
 
 # ---------------------------------------------------------------------------
 PNG_HEADER: bytes = b"\x89PNG\r\n\x1a\n"
@@ -124,6 +124,10 @@ class TestConstants(unittest.TestCase):
 
     def test_slide_keep_bytes(self):
         self.assertEqual(SLIDE_KEEP_BYTES, OVERLAP_SIZE)
+
+    def test_bmp_signature_is_not_registered(self):
+        headers = [header for _, variants in _SIGNATURES for header, _ in variants]
+        self.assertNotIn(b"BM", headers)
 
 
 # ===========================================================================
@@ -277,9 +281,13 @@ class TestSplitHeaderDetection(unittest.TestCase):
 
         disk_path = _write_temp_file(stream)
         out_dir = tempfile.mkdtemp(prefix="sa_test_")
+        recovered_data = None
         try:
             scanner = DriveScanner(disk_path, chunk_size=CHUNK_SIZE, overlap_size=OVERLAP_SIZE)
             results = _TestCarver().carve_stream(scanner=scanner, output_dir=out_dir)
+            png_result = next(r for r in results if r.file_type == "PNG")
+            with open(png_result.export_path, "rb") as recovered:
+                recovered_data = recovered.read()
         finally:
             os.remove(disk_path)
             shutil.rmtree(out_dir, ignore_errors=True)
@@ -290,6 +298,134 @@ class TestSplitHeaderDetection(unittest.TestCase):
         offsets = [r.offset_int for r in png_results]
         self.assertIn(self.SPLIT_INDEX, offsets,
                       f"Expected PNG at {self.SPLIT_INDEX}; got offsets: {offsets}")
+        self.assertEqual(png_results[0].size_bytes, len(png_body))
+        self.assertEqual(recovered_data, png_body)
+
+
+class TestCarverProcessesFreshBytesOnce(unittest.TestCase):
+    def test_completed_file_in_overlap_is_not_recovered_twice(self):
+        # Keep a complete legacy candidate in window 1's tail. Window 2 repeats
+        # that tail as overlap, but the carver must not rediscover the header.
+        header = b"TEST"
+        footer = b"DONE"
+        candidate = header + b"x" * 5000 + footer
+        chunk_size = 8192
+        stream = candidate + b"\x00" * (chunk_size - len(candidate)) + b"z" * 200
+        disk_path = _write_temp_file(stream)
+        out_dir = tempfile.mkdtemp(prefix="sa_dedupe_")
+        progress = []
+        signatures = [("test", [(header, footer)])]
+        try:
+            scanner = DriveScanner(disk_path, chunk_size=chunk_size, overlap_size=chunk_size)
+            results = _TestCarver(signatures=signatures).carve_stream(
+                scanner=scanner,
+                output_dir=out_dir,
+                progress_callback=lambda done, _total, _count: progress.append(done),
+            )
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].size_bytes, len(candidate))
+            with open(results[0].export_path, "rb") as recovered:
+                self.assertEqual(recovered.read(), candidate)
+            self.assertEqual(progress[-1], len(stream))
+        finally:
+            os.remove(disk_path)
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+    def test_footer_split_across_chunk_boundary_is_detected_once(self):
+        header = b"TEST"
+        footer = b"DONE"
+        candidate = header + b"q" * (8192 - len(header) - 2) + footer
+        stream = candidate + b"tail data"
+        disk_path = _write_temp_file(stream)
+        out_dir = tempfile.mkdtemp(prefix="sa_footer_split_")
+        try:
+            scanner = DriveScanner(disk_path, chunk_size=8192, overlap_size=32)
+            results = _TestCarver(signatures=[("test", [(header, footer)])]).carve_stream(
+                scanner=scanner, output_dir=out_dir
+            )
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].size_bytes, len(candidate))
+            with open(results[0].export_path, "rb") as recovered:
+                self.assertEqual(recovered.read(), candidate)
+        finally:
+            os.remove(disk_path)
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+    def test_zero_overlap_does_not_repeat_chunks(self):
+        data = bytes(range(256)) * 5
+        windows = _collect_windows(data, chunk_size=128, overlap_size=0)
+        self.assertEqual(b"".join(chunk for _, chunk in windows), data)
+
+    def test_repeated_short_reads_keep_boundary_context(self):
+        class ShortReader:
+            def __init__(self, wrapped, limit):
+                self.wrapped = wrapped
+                self.limit = limit
+
+            def read(self, requested):
+                return self.wrapped.read(min(requested, self.limit))
+
+            def seek(self, offset):
+                return self.wrapped.seek(offset)
+
+            def close(self):
+                self.wrapped.close()
+
+        candidate = b"TEST" + b"x" * 4994 + b"DONE"
+        disk_path = _write_temp_file(candidate)
+        out_dir = tempfile.mkdtemp(prefix="sa_short_reads_")
+        try:
+            scanner = DriveScanner(disk_path, chunk_size=2048, overlap_size=32)
+            scanner._fh = ShortReader(open(disk_path, "rb"), 1000)
+            results = _TestCarver(signatures=[("test", [(b"TEST", b"DONE")])]).carve_stream(
+                scanner=scanner, output_dir=out_dir
+            )
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].size_bytes, len(candidate))
+            with open(results[0].export_path, "rb") as recovered:
+                self.assertEqual(recovered.read(), candidate)
+        finally:
+            os.remove(disk_path)
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+    def test_read_error_propagates_and_closes_reader(self):
+        class FailingReader:
+            closed = False
+
+            def seek(self, _offset):
+                return 0
+
+            def read(self, _requested):
+                raise OSError("synthetic read failure")
+
+            def close(self):
+                self.closed = True
+
+        disk_path = _write_temp_file(b"synthetic")
+        out_dir = tempfile.mkdtemp(prefix="sa_read_error_")
+        reader = FailingReader()
+        scanner = DriveScanner(disk_path)
+        scanner._fh = reader
+        try:
+            with self.assertRaisesRegex(OSError, "synthetic read failure"):
+                _TestCarver().carve_stream(scanner=scanner, output_dir=out_dir)
+            self.assertTrue(reader.closed)
+        finally:
+            os.remove(disk_path)
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+    def test_stop_requested_before_processing_stops_cleanly(self):
+        disk_path = _write_temp_file(_make_minimal_png())
+        out_dir = tempfile.mkdtemp(prefix="sa_stopped_")
+        carver = _TestCarver()
+        carver.stop_flag = True
+        try:
+            results = carver.carve_stream(DriveScanner(disk_path), out_dir)
+            self.assertEqual(results, [])
+            self.assertEqual(os.listdir(out_dir), [])
+        finally:
+            os.remove(disk_path)
+            shutil.rmtree(out_dir, ignore_errors=True)
 
 
 # ===========================================================================
@@ -313,6 +449,23 @@ class TestAllocatedFileCarving(unittest.TestCase):
         png_results = [r for r in results if r.file_type == "PNG"]
         self.assertTrue(png_results, "PNG in allocated region was not carved")
         self.assertEqual(png_results[0].offset_int, len(allocated_prefix))
+
+
+class TestRemovedBMPRecovery(unittest.TestCase):
+    """BMP-like bytes must not be treated as a generic legacy signature."""
+
+    def test_bm_prefix_is_not_carved(self):
+        stream = b"BM" + bytes((i * 17 + 9) % 256 for i in range(8192))
+        disk_path = _write_temp_file(stream)
+        out_dir = tempfile.mkdtemp(prefix="sa_no_bmp_")
+        try:
+            scanner = DriveScanner(disk_path, chunk_size=4096, overlap_size=512)
+            results = _TestCarver().carve_stream(scanner=scanner, output_dir=out_dir)
+        finally:
+            os.remove(disk_path)
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+        self.assertFalse(results)
 
 
 # ===========================================================================

@@ -4,43 +4,31 @@ smart_autopsy/core/parsers.py
 Module 2a — Format-Aware Structural Parsers
 Smart Autopsy | Digital Forensics Platform
 
-Each public function in this module receives a raw byte buffer that begins
-exactly at a valid file-type header and attempts to delimit the true end of
-that file by walking its internal chunk/segment/frame structure rather than
-searching naively for a footer byte-sequence.
+Each ``delimit_*`` function is given a buffer and the index of a file header.
+It walks the format's internal structure to find where that file really ends,
+and tells the carver where to resume searching.  Knowing the true end is what
+lets the carver recover files that sit directly after one another.
 
-Public API
-──────────
-    carve_png (buf, offset, max_bytes) -> (bytes | None, str)
-    carve_jpeg(buf, offset, max_bytes) -> (bytes | None, str)
-    carve_pdf (buf, offset, max_bytes) -> (bytes | None, str)
-    carve_mp3 (buf, offset, max_bytes) -> (bytes | None, str)
+Streaming API (used by the carver)
+──────────────────────────────────
+    delimit_xxx(buf, start, limit, final, capped, find) -> ParseResult
 
-    All four functions accept an optional ``max_bytes`` keyword argument
-    that overrides the per-format default from ``FORMAT_MAX_BYTES``.  Pass
-    a custom value to tighten or relax the upper-bound at call time without
-    touching the global table.
+    buf    : bytes-like buffer holding the candidate
+    start  : index of the header in *buf*
+    limit  : index one past the last byte the parser may look at
+    final  : True when no more bytes will ever be supplied for this candidate
+    capped : True when *limit* is the format's size cap, not the end of data
+    find   : find(needle, index) -> index or -1, searching *buf*
 
-Return contract
+Convenience API
 ───────────────
-    (carved_bytes, status_message)
-
-    carved_bytes : bytes  — the complete carved file, ready to write to disk.
-                   None   — the candidate was rejected (false positive or
-                            structurally invalid); caller should discard it.
-    status_message : human-readable one-liner explaining the outcome.
+    carve_png / carve_jpeg / carve_pdf / carve_mp3 / carve_gif / carve_zip
+        (buf, offset, max_bytes) -> (bytes | None, status_message)
 
 Global policy
 ─────────────
-    MIN_FILE_BYTES = 4096 (4 KiB / 1 standard sector-cluster block).
-    Any carved payload below this threshold is unconditionally rejected as a
-    false-positive artifact regardless of structural validity.
-
-    FORMAT_MAX_BYTES maps each supported extension to its upper-bound cap:
-        png  — 100 MiB  (high-res screenshots / lossless graphics)
-        jpg  —  50 MiB  (standard DSLR / phone camera photos)
-        pdf  — 250 MiB  (large multi-page scanned documents)
-        mp3  — 150 MiB  (long audio tracks / podcasts)
+    MIN_FILE_BYTES = 4096.  Smaller payloads are discarded as fragments.
+    FORMAT_MAX_BYTES holds the per-format size caps.
 
 Author : Smart Autopsy Engineering Team
 Python : 3.9+
@@ -52,7 +40,7 @@ import logging
 import re
 import struct
 import zlib
-from typing import Optional, Tuple
+from typing import Callable, NamedTuple, Optional, Tuple
 
 log = logging.getLogger("smart_autopsy.parsers")
 
@@ -62,500 +50,526 @@ log = logging.getLogger("smart_autopsy.parsers")
 
 MIN_FILE_BYTES: int = 4096     # 4 KiB hard minimum — discard below this
 
-# Per-format upper-bound caps (configurable via the max_bytes parameter).
-# Keys match the extension strings used in carver.py's signature table.
+# Per-format upper-bound caps.  Keys match the extensions in carver.py.
 FORMAT_MAX_BYTES: dict = {
-    "png": 100 * 1024 * 1024,   # 100 MiB — high-res PNGs / screenshots
-    "jpg":  50 * 1024 * 1024,   #  50 MiB — standard camera photos
-    "pdf": 250 * 1024 * 1024,   # 250 MiB — large documents / multi-page scans
-    "mp3": 150 * 1024 * 1024,   # 150 MiB — long audio tracks / podcasts
+    "png":  100 * 1024 * 1024,
+    "jpg":   50 * 1024 * 1024,
+    "pdf":  250 * 1024 * 1024,
+    "mp3":  150 * 1024 * 1024,
+    "gif":  100 * 1024 * 1024,
+    "zip":  100 * 1024 * 1024,
+    "docx": 100 * 1024 * 1024,
 }
 
-# Convenience scalar for legacy callers that referenced MAX_FILE_BYTES.
-# Equals the largest single-format cap so it is always a safe upper bound.
+# Largest single-format cap.
 MAX_FILE_BYTES: int = max(FORMAT_MAX_BYTES.values())  # 250 MiB
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Type alias
-# ─────────────────────────────────────────────────────────────────────────────
-
 CarveResult = Tuple[Optional[bytes], str]
+FindFunc = Callable[[bytes, int], int]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Parser result
+# ─────────────────────────────────────────────────────────────────────────────
+
+NEED_MORE = "need_more"   # undecided; call again with more data
+ACCEPT = "accept"         # buf[start:end] is a file
+REJECT = "reject"         # not a file
+
+
+class ParseResult(NamedTuple):
+    """Outcome of delimiting one candidate.
+
+    ``resume`` is where header searching continues.  It equals ``end`` for a
+    file whose end is certain, and falls just after ``start`` otherwise, so an
+    uncertain candidate can never hide the files that follow it.
+    ``truncated`` marks files that simply ran out of input.
+    """
+
+    status: str
+    message: str
+    end: int = 0
+    resume: int = 0
+    truncated: bool = False
+
+
+def _more() -> ParseResult:
+    return ParseResult(NEED_MORE, "more data required")
+
+
+def _reject(start: int, message: str) -> ParseResult:
+    return ParseResult(REJECT, message, start, start + 1)
+
+
+def _intact(end: int, message: str) -> ParseResult:
+    return ParseResult(ACCEPT, message, end, end)
+
+
+def _damaged(start: int, end: int, message: str, truncated: bool = False) -> ParseResult:
+    return ParseResult(ACCEPT, message, end, start + 1, truncated)
+
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Internal helpers
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _size_check(data: bytes, label: str) -> CarveResult:
-    """Return an error result if *data* is below the minimum file size."""
-    if len(data) < MIN_FILE_BYTES:
-        msg = (
-            f"{label}: discarded — {len(data)} B < {MIN_FILE_BYTES} B "
-            f"minimum (false-positive fragment)"
-        )
-        log.debug(msg)
-        return None, msg
-    return data, f"{label}: OK ({len(data):,} B)"
-
-
-def _read_be_uint32(buf: bytes, pos: int) -> int:
-    """Read a 4-byte big-endian unsigned integer from *buf* at *pos*."""
-    return struct.unpack_from(">I", buf, pos)[0]
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PNG Parser
+# PNG
 # ══════════════════════════════════════════════════════════════════════════════
 
 _PNG_HEADER: bytes = b"\x89PNG\r\n\x1a\n"
-_PNG_HEADER_LEN: int = 8
-_PNG_IEND_TYPE: bytes = b"IEND"
-
-# Minimum required chunk overhead: 4 (length) + 4 (type) + 0 (data) + 4 (CRC)
-_PNG_CHUNK_MIN: int = 12
+_PNG_CHUNK_TYPE_RE: re.Pattern = re.compile(rb"[A-Za-z]{4}")
 
 
-def carve_png(buf: bytes, offset: int = 0,
-              max_bytes: Optional[int] = None) -> CarveResult:
-    """Parse a PNG byte stream starting at *offset* in *buf*.
+def delimit_png(buf, start: int, limit: int, final: bool,
+                capped: bool, find: FindFunc) -> ParseResult:
+    """Walk PNG chunks, verifying each CRC, until IEND."""
+    if buf[start:start + 8] != _PNG_HEADER:
+        return _reject(start, "header mismatch")
 
-    Walks chunk-by-chunk (length -> type -> data -> CRC32), verifying the CRC
-    of every chunk with ``zlib.crc32``.  Stops when the ``IEND`` chunk is
-    reached and consumed.
-
-    Parameters
-    ----------
-    buf       : bytes        - raw byte buffer containing the PNG (and more).
-    offset    : int          - byte position where the PNG header starts.
-    max_bytes : int | None   - upper-bound cap in bytes.  Defaults to
-                               ``FORMAT_MAX_BYTES['png']`` (100 MiB).
-
-    Returns
-    -------
-    (carved_bytes, status) - see module docstring for the return contract.
-    """
-    _max: int = max_bytes if max_bytes is not None else FORMAT_MAX_BYTES["png"]
-    label = f"PNG@0x{offset:08X}"
-
-    if buf[offset : offset + _PNG_HEADER_LEN] != _PNG_HEADER:
-        return None, f"{label}: header mismatch"
-
-    pos: int = offset + _PNG_HEADER_LEN   # points past the 8-byte signature
-    chunks_parsed: int = 0
-
-    while pos < len(buf):
-        # Need at least 12 bytes for a minimal chunk
-        if pos + _PNG_CHUNK_MIN > len(buf):
-            return None, f"{label}: truncated — buffer ended inside chunk header"
-
-        chunk_length: int = _read_be_uint32(buf, pos)
-        pos += 4
-
-        chunk_type: bytes = buf[pos : pos + 4]
-        pos += 4
-
-        # Sanity guard on chunk length
-        if chunk_length > _max:
-            return None, (
-                f"{label}: rejected — chunk '{chunk_type}' declares "
-                f"length {chunk_length:,} B (exceeds {_max:,} B cap)"
-            )
-
-        # Need chunk_length bytes of data + 4 bytes of CRC
-        if pos + chunk_length + 4 > len(buf):
-            return None, (
-                f"{label}: truncated — buffer ended inside chunk "
-                f"'{chunk_type}' data/CRC"
-            )
-
-        chunk_data: bytes = buf[pos : pos + chunk_length]
-        pos += chunk_length
-
-        stored_crc: int = _read_be_uint32(buf, pos)
-        pos += 4
-
-        # Verify CRC32 over (type || data)
-        computed_crc: int = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
-        if computed_crc != stored_crc:
-            log.debug(
-                "%s: CRC mismatch on chunk '%s' (stored=0x%08X, computed=0x%08X) "
-                "after %d valid chunks — stopping",
-                label, chunk_type, stored_crc, computed_crc, chunks_parsed,
-            )
-            if chunks_parsed == 0:
-                return None, f"{label}: first chunk CRC invalid — not a valid PNG"
+    pos = start + 8
+    chunks = 0
+    while True:
+        if pos + 12 > limit:
+            break
+        length = struct.unpack_from(">I", buf, pos)[0]
+        if not _PNG_CHUNK_TYPE_RE.match(buf, pos + 4, pos + 8):
+            if chunks == 0:
+                return _reject(start, "first chunk type invalid")
+            return _damaged(start, pos, f"invalid chunk type after {chunks} chunks")
+        chunk_end = pos + 12 + length
+        if chunk_end - start > FORMAT_MAX_BYTES["png"]:
+            return _reject(start, f"chunk length {length:,} B exceeds the size cap")
+        if chunk_end > limit:
             break
 
-        chunks_parsed += 1
-        log.debug("%s: chunk '%s' len=%d CRC OK", label, chunk_type, chunk_length)
+        stored = struct.unpack_from(">I", buf, chunk_end - 4)[0]
+        if zlib.crc32(buf[pos + 4:chunk_end - 4]) & 0xFFFFFFFF != stored:
+            if chunks == 0:
+                return _reject(start, "first chunk CRC invalid")
+            return _damaged(start, chunk_end, f"CRC mismatch after {chunks} chunks")
+        chunks += 1
+        is_end = buf[pos + 4:pos + 8] == b"IEND"
+        pos = chunk_end
+        if is_end:
+            return _intact(pos, f"IEND reached, {chunks} chunks")
 
-        if chunk_type == _PNG_IEND_TYPE:
-            carved: bytes = buf[offset:pos]
-            log.info("%s: IEND reached — %d chunks, %d B", label, chunks_parsed, len(carved))
-            return _size_check(carved, label)
-
-    # Reached end of buffer without IEND — truncated PNG
-    carved = buf[offset:pos]
-    log.warning("%s: IEND not found — truncated PNG, flushing %d B", label, len(carved))
-    return _size_check(carved, label)
+    if not final:
+        return _more()
+    return _reject(start, "truncated before IEND")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# JPEG Parser
+# JPEG
 # ══════════════════════════════════════════════════════════════════════════════
 
-_JPEG_SOI: bytes = b"\xFF\xD8"
-_JPEG_EOI: bytes = b"\xFF\xD9"
-_JPEG_SOI_LEN: int = 2
-_JPEG_EOI_LEN: int = 2
+# In scan data, 0xFF is followed by 0x00 (stuffing), 0xFF (fill) or RST0-RST7.
+# Anything else is a real marker.
+_JPEG_SCAN_MARKER_RE: re.Pattern = re.compile(rb"\xff[^\x00\xff\xd0-\xd7]", re.DOTALL)
 
-# Standalone markers (no length field follows)
-_JPEG_STANDALONE_MARKERS: frozenset = frozenset({
-    0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7,  # RST0..RST7
-    0xD8,  # SOI (Start Of Image)
-    0xD9,  # EOI (End Of Image) — handled explicitly above
-    0x01,  # TEM (Temporary Private Use)
-})
-
-# SOS marker value
-_JPEG_SOS_MARKER: int = 0xDA
+# Segments that may legally sit between the scans of a multi-scan JPEG.
+_JPEG_BETWEEN_SCANS: frozenset = frozenset(
+    {0xC4, 0xCC, 0xDA, 0xDB, 0xDC, 0xDD, 0xFE, *range(0xE0, 0xF0)}
+)
 
 
-def carve_jpeg(buf: bytes, offset: int = 0,
-               max_bytes: Optional[int] = None) -> CarveResult:
-    """Parse a JPEG byte stream starting at *offset* in *buf*.
+def delimit_jpeg(buf, start: int, limit: int, final: bool,
+                 capped: bool, find: FindFunc) -> ParseResult:
+    """Walk JPEG segments and every scan (progressive files have several)."""
+    if buf[start:start + 2] != b"\xff\xd8":
+        return _reject(start, "SOI marker missing")
 
-    Walks the JPEG APP/marker segment chain using the 2-byte marker + 2-byte
-    length header to hop between segments.  When the SOS (Start Of Scan)
-    marker is found the parser scans the subsequent entropy-coded data for a
-    properly placed \\xFF\\xD9 EOI marker, ignoring stuffed \\xFF\\x00 bytes.
+    def ran_out() -> ParseResult:
+        if not final:
+            return _more()
+        return _damaged(start, limit, "truncated before EOI", truncated=True)
 
-    Parameters
-    ----------
-    buf       : bytes        - raw byte buffer (may contain data after the JPEG).
-    offset    : int          - byte position of the JPEG SOI (\\xFF\\xD8) header.
-    max_bytes : int | None   - upper-bound cap in bytes.  Defaults to
-                               ``FORMAT_MAX_BYTES['jpg']`` (50 MiB).  The JPEG
-                               parser uses this only to guard the truncated-
-                               stream fallback path.
-
-    Returns
-    -------
-    (carved_bytes, status) - see module docstring for the return contract.
-    """
-    _max: int = max_bytes if max_bytes is not None else FORMAT_MAX_BYTES["jpg"]
-    label = f"JPEG@0x{offset:08X}"
-
-    if buf[offset : offset + _JPEG_SOI_LEN] != _JPEG_SOI:
-        return None, f"{label}: SOI marker missing"
-
-    pos: int = offset + _JPEG_SOI_LEN   # skip over SOI
-    segments_parsed: int = 0
-
-    while pos < len(buf):
+    pos = start + 2
+    while True:
+        # ── Marker segment ────────────────────────────────────────────────
+        if pos + 2 > limit:
+            return ran_out()
         if buf[pos] != 0xFF:
-            log.debug("%s: lost marker sync at 0x%X after %d segments", label, pos, segments_parsed)
-            break
-
-        # Skip padding 0xFF bytes (allowed by JFIF spec)
-        while pos < len(buf) and buf[pos] == 0xFF:
+            return _damaged(start, pos, "lost marker sync")
+        while pos < limit and buf[pos] == 0xFF:
             pos += 1
-
-        if pos >= len(buf):
-            break
-
-        marker: int = buf[pos]
+        if pos >= limit:
+            return ran_out()
+        marker = buf[pos]
         pos += 1
-        segments_parsed += 1
-
-        # EOI — we're done
         if marker == 0xD9:
-            carved: bytes = buf[offset : pos]
-            log.info("%s: EOI found at 0x%X — %d B", label, pos, len(carved))
-            return _size_check(carved, label)
-
-        # Standalone markers have no length field
-        if marker in _JPEG_STANDALONE_MARKERS:
+            return _intact(pos, "EOI reached")
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker < 0xC0 or marker == 0xD8:
+            return _damaged(start, pos - 2, f"unexpected marker 0x{marker:02X}")
+        if pos + 2 > limit:
+            return ran_out()
+        length = struct.unpack_from(">H", buf, pos)[0]
+        if length < 2:
+            return _reject(start, f"invalid segment length {length}")
+        pos += length
+        if marker != 0xDA:
             continue
 
-        # All other markers have a 2-byte length field (big-endian, includes
-        # the 2 length bytes themselves)
-        if pos + 2 > len(buf):
-            return None, f"{label}: truncated inside marker 0x{marker:02X} length field"
-
-        seg_length: int = struct.unpack_from(">H", buf, pos)[0]
-        if seg_length < 2:
-            return None, f"{label}: invalid segment length {seg_length} for marker 0x{marker:02X}"
-
-        data_length: int = seg_length - 2
-        pos += 2   # advance past the 2 length bytes
-
-        if marker == _JPEG_SOS_MARKER:
-            pos += data_length  # skip SOS segment header
-            eoi_pos = _find_jpeg_eoi(buf, pos)
-            if eoi_pos == -1:
-                carved = buf[offset : offset + _max]
-                log.warning("%s: no EOI in scan data — truncated JPEG, %d B", label, len(carved))
-                return _size_check(carved, label)
-            carved = buf[offset : eoi_pos + _JPEG_EOI_LEN]
-            log.info("%s: EOI after scan data at 0x%X — %d B", label, eoi_pos, len(carved))
-            return _size_check(carved, label)
-
-        pos += data_length
-
-    carved = buf[offset:pos]
-    log.warning("%s: buffer ended mid-parse — truncated JPEG, %d B", label, len(carved))
-    return _size_check(carved, label)
-
-
-def _find_jpeg_eoi(buf: bytes, scan_start: int) -> int:
-    """Locate the real EOI (\\xFF\\xD9) in JPEG entropy-coded scan data.
-
-    Inside entropy-coded data the byte 0xFF is always followed by 0x00
-    (byte-stuffing) when it is part of image data; a genuine marker has a
-    non-zero second byte.  We scan forward looking for 0xFF followed by a
-    non-0x00 byte and treat the first 0xFF 0xD9 we find as the EOI.
-
-    Returns the offset of 0xFF in *buf*, or -1 if not found.
-    """
-    i: int = scan_start
-    limit: int = len(buf) - 1
-    while i < limit:
-        if buf[i] == 0xFF:
-            next_byte: int = buf[i + 1]
-            if next_byte == 0x00:
-                i += 2
-                continue
-            if next_byte == 0xD9:
-                return i
-            if 0xD0 <= next_byte <= 0xD7:
-                i += 2   # skip RST marker
-                continue
-            return -1
-        i += 1
-    return -1
+        # ── Entropy-coded scan data ───────────────────────────────────────
+        damaged = False
+        while True:
+            match = _JPEG_SCAN_MARKER_RE.search(buf, pos, limit) if pos < limit else None
+            if match is None:
+                return ran_out()
+            pos = match.start()
+            code = buf[pos + 1]
+            if code == 0xD9:
+                if damaged:
+                    return _damaged(start, pos + 2, "EOI reached after damaged scan data")
+                return _intact(pos + 2, "EOI reached")
+            if code == 0xD8:
+                return _damaged(start, pos, "another JPEG starts before EOI")
+            if code in _JPEG_BETWEEN_SCANS and not damaged:
+                break   # parse it as a segment
+            damaged = True
+            pos += 2
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PDF Parser
+# PDF
 # ══════════════════════════════════════════════════════════════════════════════
 
 _PDF_HEADER_RE: re.Pattern = re.compile(rb"%PDF-[0-9]\.[0-9]")
 _PDF_EOF_MARKER: bytes = b"%%EOF"
 _PDF_STRUCTURAL_KEYWORDS: tuple = (b"obj", b"endobj", b"xref", b"startxref", b"%%EOF")
 _PDF_MIN_KEYWORDS: int = 4
+_PDF_LOOKAHEAD: int = 64
+
+# What follows an %%EOF that is not the last one: the body of a linearized
+# file, an incremental update, or the rest of a stream holding another PDF.
+_PDF_CONTINUES_RE: re.Pattern = re.compile(
+    rb"\s*(?:\d+\s+\d+\s+obj|xref|startxref|endstream|%BeginExifTool)"
+)
+_PDF_STARTXREF_RE: re.Pattern = re.compile(rb"startxref\s+(\d{1,12})\s*$")
+_PDF_XREF_TARGET_RE: re.Pattern = re.compile(rb"\s*(?:xref|\d+\s+\d+\s+obj)")
 
 
-def carve_pdf(buf: bytes, offset: int = 0,
-              max_bytes: Optional[int] = None) -> CarveResult:
-    """Parse a PDF byte stream starting at *offset* in *buf*.
+def delimit_pdf(buf, start: int, limit: int, final: bool,
+                capped: bool, find: FindFunc) -> ParseResult:
+    """End at the first %%EOF that is not followed by more of the same PDF."""
+    if start + 8 > limit and not final:
+        return _more()
+    if not _PDF_HEADER_RE.match(buf, start, limit):
+        return _reject(start, "header pattern mismatch")
 
-    Strategy:
-    1.  Verify the %PDF-X.Y header regex.
-    2.  Scan forward for %%EOF (last occurrence within *max_bytes* window).
-    3.  Verify the extracted slice contains the minimum structural keywords.
-    4.  Apply the 4 KiB minimum-size filter.
+    def has_structure(end: int) -> bool:
+        present = sum(buf.find(kw, start, end) != -1 for kw in _PDF_STRUCTURAL_KEYWORDS)
+        return present >= _PDF_MIN_KEYWORDS
 
-    Parameters
-    ----------
-    buf       : bytes        - raw byte buffer.
-    offset    : int          - byte position of the %PDF header.
-    max_bytes : int | None   - upper-bound cap in bytes.  Defaults to
-                               ``FORMAT_MAX_BYTES['pdf']`` (250 MiB).
+    pos = start + 8
+    last_end = 0
+    while True:
+        eof = find(_PDF_EOF_MARKER, pos)
+        if eof == -1 or eof + 5 > limit:
+            break
+        pos = eof + 5
+        if pos + _PDF_LOOKAHEAD > limit and not final:
+            return _more()
 
-    Returns
-    -------
-    (carved_bytes, status) - see module docstring.
-    """
-    _max: int = max_bytes if max_bytes is not None else FORMAT_MAX_BYTES["pdf"]
-    label = f"PDF@0x{offset:08X}"
+        end = pos   # keep the newline that terminates the marker
+        if buf[end:min(end + 2, limit)] == b"\r\n":
+            end += 2
+        elif buf[end:min(end + 1, limit)] in (b"\r", b"\n"):
+            end += 1
+        if _PDF_CONTINUES_RE.match(buf, pos, min(pos + _PDF_LOOKAHEAD, limit)):
+            last_end = end
+            continue
 
-    if not _PDF_HEADER_RE.match(buf, offset):
-        return None, f"{label}: header pattern mismatch"
-
-    search_end: int = min(offset + _max, len(buf))
-    window: bytes   = buf[offset:search_end]
-
-    eof_pos = window.rfind(_PDF_EOF_MARKER)
-    if eof_pos == -1:
-        return None, f"{label}: %%EOF marker not found within {_max:,} B window"
-
-    end_pos: int = offset + eof_pos + len(_PDF_EOF_MARKER) + 2
-    end_pos = min(end_pos, len(buf))
-
-    carved: bytes = buf[offset:end_pos]
-
-    missing = [kw for kw in _PDF_STRUCTURAL_KEYWORDS if kw not in carved]
-    if len(missing) > len(_PDF_STRUCTURAL_KEYWORDS) - _PDF_MIN_KEYWORDS:
-        return None, (
-            f"{label}: rejected — missing structural keywords: "
-            + ", ".join(k.decode(errors="replace") for k in missing)
+        # startxref must point at a cross-reference section of this document.
+        # If it does not, the %%EOF may belong to a different PDF.
+        ref = _PDF_STARTXREF_RE.search(buf[max(start, eof - 64):eof])
+        target = int(ref.group(1)) if ref else None
+        verified = target is not None and bool(
+            _PDF_XREF_TARGET_RE.match(buf, min(start + target, eof), eof)
         )
+        if target is not None:
+            other = find(b"%PDF-", start + 5)
+            if start < other < eof and _PDF_XREF_TARGET_RE.match(
+                    buf, min(other + target, eof), eof):
+                end, verified = other, False   # it fits the later PDF
+        if not has_structure(end):
+            return _reject(start, "structural keywords missing")
+        if verified:
+            return _intact(end, "%%EOF reached")
+        return _damaged(start, end, "cross-reference offset does not match")
 
-    log.info("%s: %%EOF at +%d, %d B, structural keywords present", label, eof_pos, len(carved))
-    return _size_check(carved, label)
+    if not final:
+        return _more()
+    if last_end and has_structure(last_end):
+        return _damaged(start, last_end, "final %%EOF missing", truncated=True)
+    return _reject(start, "%%EOF not found")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# MP3 Parser
+# MP3
 # ══════════════════════════════════════════════════════════════════════════════
-
-_ID3_HEADER: bytes = b"ID3"
-_ID3_HEADER_LEN: int = 3
 
 _MP3_MIN_FRAME_RUN: int = 3
+_MP3_SYNC_WINDOW: int = 64 * 1024   # search range for audio after an ID3 tag
 
-# MPEG-1 Layer 3 bitrate table (kbps), indexed by bits 7-4 of the 3rd header byte
+# Layer III bitrates (kbps) and sample rates, indexed by frame-header bits.
 _MPEG1_L3_BITRATES: tuple = (
-    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, -1
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
 )
+_MPEG2_L3_BITRATES: tuple = (
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
+)
+_MPEG1_SAMPLE_RATES: tuple = (44100, 48000, 32000, 0)
+_MPEG2_SAMPLE_RATES: tuple = (22050, 24000, 16000, 0)
 
-# Sample rate table for MPEG-1, indexed by bits 3-2
-_MPEG1_SAMPLE_RATES: tuple = (44100, 48000, 32000, -1)
 
-
-def _parse_mp3_frame_header(buf: bytes, pos: int) -> Optional[int]:
-    """Attempt to parse an MPEG-1/2 Layer 3 frame at *pos* in *buf*.
-
-    Returns the frame length in bytes on success, or None if invalid.
-    """
+def _parse_mp3_frame_header(buf, pos: int) -> Optional[int]:
+    """Return the length of the MPEG-1/2 Layer III frame at *pos*, or None."""
     if pos + 4 > len(buf):
         return None
-
-    b0: int = buf[pos]
-    b1: int = buf[pos + 1]
-    b2: int = buf[pos + 2]
-
-    # 11-bit sync word
-    if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
+    b1, b2 = buf[pos + 1], buf[pos + 2]
+    if buf[pos] != 0xFF or (b1 & 0xE0) != 0xE0 or (b1 >> 1) & 0x03 != 1:
         return None
 
-    mpeg_id: int = (b1 >> 3) & 0x03
-    if mpeg_id not in (2, 3):
+    version = (b1 >> 3) & 0x03
+    if version == 3:
+        bitrates, rates, factor = _MPEG1_L3_BITRATES, _MPEG1_SAMPLE_RATES, 144
+    elif version == 2:
+        bitrates, rates, factor = _MPEG2_L3_BITRATES, _MPEG2_SAMPLE_RATES, 72
+    else:
         return None
 
-    layer: int = (b1 >> 1) & 0x03
-    if layer != 1:   # 01 = Layer 3
+    bitrate = bitrates[b2 >> 4]
+    rate = rates[(b2 >> 2) & 0x03]
+    if not bitrate or not rate:
         return None
-
-    bitrate_idx: int = (b2 >> 4) & 0x0F
-    bitrate: int = _MPEG1_L3_BITRATES[bitrate_idx]
-    if bitrate <= 0:
-        return None
-
-    sr_idx: int = (b2 >> 2) & 0x03
-    sample_rate: int = _MPEG1_SAMPLE_RATES[sr_idx]
-    if sample_rate < 0:
-        return None
-
-    padding: int = (b2 >> 1) & 0x01
-    frame_length: int = (144 * bitrate * 1000) // sample_rate + padding
-    if frame_length < 24:
-        return None
-
-    return frame_length
+    return factor * bitrate * 1000 // rate + ((b2 >> 1) & 0x01)
 
 
-def _find_mp3_sync(buf: bytes, start: int) -> int:
-    """Find the next candidate MP3 frame sync at or after *start*.
+def _walk_mp3_frames(buf, pos: int, limit: int) -> Tuple[int, int, int, bool]:
+    """Return (frame count, end, start of last frame, reached the limit)."""
+    frames = 0
+    last = pos
+    while pos + 4 <= limit:
+        length = _parse_mp3_frame_header(buf, pos)
+        if length is None:
+            return frames, pos, last, False
+        if pos + length > limit:
+            return frames, limit, pos, True
+        frames += 1
+        last = pos
+        pos += length
+    return frames, pos, last, True
 
-    Returns the offset, or -1 if not found.
+
+def delimit_mp3(buf, start: int, limit: int, final: bool,
+                capped: bool, find: FindFunc) -> ParseResult:
+    """Follow consecutive MPEG frames, optionally preceded by an ID3v2 tag."""
+    if start + 10 > limit:
+        return _more() if not final else _reject(start, "too short")
+
+    audio = start
+    window = 1   # untagged audio must begin exactly at the header
+    if buf[start:start + 3] == b"ID3":
+        size = buf[start + 6:start + 10]
+        if buf[start + 3] not in (2, 3, 4) or buf[start + 4] == 0xFF \
+                or any(b & 0x80 for b in size):
+            return _reject(start, "malformed ID3 header")
+        audio = start + 10 + (size[0] << 21 | size[1] << 14 | size[2] << 7 | size[3])
+        window = _MP3_SYNC_WINDOW
+        if audio - start > FORMAT_MAX_BYTES["mp3"]:
+            return _reject(start, "ID3 tag exceeds the size cap")
+
+    pos = audio
+    while pos < min(audio + window, limit):
+        if window > 1:
+            pos = buf.find(b"\xff", pos, min(audio + window, limit))
+            if pos == -1:
+                break
+        frames, end, last, at_limit = _walk_mp3_frames(buf, pos, limit)
+        if at_limit and not final:
+            return _more()
+        if frames >= _MP3_MIN_FRAME_RUN:
+            # Resume inside the last frame: if the audio was cut short, that
+            # frame's stated length overlaps the start of the next file.
+            # Resuming any earlier would match the remaining frames again.
+            return ParseResult(ACCEPT, f"{frames} frames", end, last + 4, at_limit)
+        pos += 1
+
+    if not final and limit < audio + window:
+        return _more()
+    return _reject(start, "no run of valid MPEG frames")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GIF
+# ══════════════════════════════════════════════════════════════════════════════
+
+def delimit_gif(buf, start: int, limit: int, final: bool,
+                capped: bool, find: FindFunc) -> ParseResult:
+    """Walk GIF blocks until the trailer.
+
+    The trailer bytes ``00 3B`` also occur inside compressed image data, so
+    searching for them directly would cut most larger files short.
     """
-    i: int = start
-    limit: int = len(buf) - 4
-    while i <= limit:
-        if buf[i] == 0xFF and (buf[i + 1] & 0xE0) == 0xE0:
-            if _parse_mp3_frame_header(buf, i) is not None:
-                return i
-        i += 1
-    return -1
+    if buf[start:start + 6] not in (b"GIF87a", b"GIF89a"):
+        return _reject(start, "header mismatch")
+
+    def color_table(flags: int) -> int:
+        return 3 << ((flags & 0x07) + 1) if flags & 0x80 else 0
+
+    images = 0
+    pos = start + 13
+    if pos <= limit:
+        pos += color_table(buf[start + 10])
+        while pos < limit:
+            block = buf[pos]
+            if block == 0x3B:
+                if not images:
+                    return _reject(start, "no image data")
+                # GIF has no checksums, so a cut-off file can reach a stray
+                # trailer byte in later data.  Keep searching from the start.
+                return ParseResult(
+                    ACCEPT, f"trailer reached, {images} image(s)", pos + 1, start + 1
+                )
+            if block == 0x21:
+                data = pos + 2
+            elif block == 0x2C:
+                if pos + 10 > limit:
+                    break
+                data = pos + 11 + color_table(buf[pos + 9])
+                images += 1
+            else:
+                if not images:
+                    return _reject(start, "invalid block")
+                return _damaged(start, pos, f"invalid block after {images} image(s)")
+            while data < limit and buf[data]:
+                data += buf[data] + 1
+            pos = data + 1   # past the zero-length terminator
+
+    if not final:
+        return _more()
+    if capped or not images:
+        return _reject(start, "trailer not found")
+    return _damaged(start, limit, "truncated before trailer", truncated=True)
 
 
-def carve_mp3(buf: bytes, offset: int = 0,
-              max_bytes: Optional[int] = None) -> CarveResult:
-    """Parse an MP3 byte stream starting at *offset* in *buf*.
+# ══════════════════════════════════════════════════════════════════════════════
+# ZIP / DOCX
+# ══════════════════════════════════════════════════════════════════════════════
 
-    Accepts two forms:
-    * ID3v2 tagged    — decodes the 4-byte syncsafe tag size, skips the tag
-                        payload, then verifies a consecutive run of MPEG frames.
-    * Raw MPEG frames — requires at least _MP3_MIN_FRAME_RUN (3) consecutive
-                        structurally valid frames before accepting.
+_ZIP_LOCAL: bytes = b"PK\x03\x04"
+_ZIP_EOCD: bytes = b"PK\x05\x06"
+_ZIP_EOCD_LEN: int = 22
 
-    Carves until lost sync or *max_bytes* from *offset*.
 
-    Parameters
-    ----------
-    buf       : bytes        - raw byte buffer.
-    offset    : int          - byte position of the ID3 tag or first sync word.
-    max_bytes : int | None   - upper-bound cap in bytes.  Defaults to
-                               ``FORMAT_MAX_BYTES['mp3']`` (150 MiB).
+def delimit_zip(buf, start: int, limit: int, final: bool,
+                capped: bool, find: FindFunc) -> ParseResult:
+    """Find the end-of-central-directory record that belongs to this archive.
 
-    Returns
-    -------
-    (carved_bytes, status) - see module docstring.
+    The record is 22 bytes plus a comment, and it states where the archive
+    began.  That separates our own record from those of nested or later ZIPs.
     """
-    _max: int = max_bytes if max_bytes is not None else FORMAT_MAX_BYTES["mp3"]
-    label = f"MP3@0x{offset:08X}"
-    pos: int = offset
+    if buf[start:start + 4] != _ZIP_LOCAL:
+        return _reject(start, "header mismatch")
 
-    # ── ID3v2 tag handling ────────────────────────────────────────────────────
-    has_id3: bool = False
-    if buf[pos : pos + _ID3_HEADER_LEN] == _ID3_HEADER:
-        has_id3 = True
-        if pos + 10 > len(buf):
-            return None, f"{label}: ID3 header present but buffer too short"
-        raw: bytes = buf[pos + 6 : pos + 10]
-        if any(b & 0x80 for b in raw):
-            return None, f"{label}: ID3 syncsafe size bytes have high bit set — malformed"
-        tag_size: int = (raw[0] << 21) | (raw[1] << 14) | (raw[2] << 7) | raw[3]
-        pos += 10 + tag_size
-        log.debug("%s: ID3v2 tag size=%d, audio starts at 0x%X", label, tag_size, pos)
-
-    # ── Find first valid frame sync ───────────────────────────────────────────
-    first_frame: int = _find_mp3_sync(buf, pos)
-    if first_frame == -1:
-        return None, f"{label}: no valid MP3 frame sync found"
-
-    # ── Walk consecutive frames ───────────────────────────────────────────────
-    frame_pos: int    = first_frame
-    frames_found: int = 0
-    first_bitrate: int    = -1
-    first_sample_rate: int = -1
-
-    while frame_pos < len(buf) and (frame_pos - offset) < _max:
-        frame_len = _parse_mp3_frame_header(buf, frame_pos)
-        if frame_len is None:
+    other = 0   # start of the first complete archive found after ours
+    pos = start + 4
+    while True:
+        eocd = find(_ZIP_EOCD, pos)
+        if eocd == -1 or eocd + _ZIP_EOCD_LEN > limit:
             break
-
-        b2: int          = buf[frame_pos + 2]
-        bitrate_idx: int = (b2 >> 4) & 0x0F
-        sr_idx: int      = (b2 >> 2) & 0x03
-        bitrate: int     = _MPEG1_L3_BITRATES[bitrate_idx]
-        sample_rate: int = _MPEG1_SAMPLE_RATES[sr_idx]
-
-        if first_bitrate == -1:
-            first_bitrate     = bitrate
-            first_sample_rate = sample_rate
-        elif bitrate != first_bitrate:
-            log.debug(
-                "%s: frame %d bitrate changed %d->%d kbps (VBR)",
-                label, frames_found, first_bitrate, bitrate,
-            )
-
-        frames_found += 1
-        frame_pos += frame_len
-
-    if frames_found < _MP3_MIN_FRAME_RUN and not has_id3:
-        return None, (
-            f"{label}: rejected — only {frames_found} consecutive valid frames "
-            f"(need {_MP3_MIN_FRAME_RUN}) and no ID3 tag"
+        pos = eocd + 4
+        disk, _, _, entries, cd_size, cd_offset, comment = struct.unpack_from(
+            "<HHHHIIH", buf, eocd + 4
         )
+        end = eocd + _ZIP_EOCD_LEN + comment
+        distance = eocd - start
+        expected = cd_offset + cd_size
 
-    if frames_found < 1:
-        return None, f"{label}: no valid frames parsed after ID3 tag"
+        if 0xFFFFFFFF in (cd_size, cd_offset) or entries == 0xFFFF:
+            # ZIP64: the real offsets are in a separate record.
+            if buf[eocd - 20:eocd - 16] == b"PK\x06\x07":
+                record = start + struct.unpack_from("<Q", buf, eocd - 12)[0]
+                if record < eocd and buf[record:record + 4] == b"PK\x06\x06":
+                    expected = distance
+        if expected == distance:
+            if end > limit:
+                if not final:
+                    return _more()
+                return _damaged(start, limit, "truncated comment", truncated=True)
+            return _intact(end, f"archive complete, {entries} entries")
 
-    carved: bytes = buf[offset:frame_pos]
-    log.info(
-        "%s: %d frames, %d B carved (id3=%s)",
-        label, frames_found, len(carved), has_id3,
+        if disk or not entries:
+            continue
+        if expected < distance and buf[eocd - expected:eocd - expected + 4] == _ZIP_LOCAL:
+            other = other or eocd - expected   # a nested or later archive
+            continue
+        # Our beginning is missing, or the archive is fragmented.
+        # Stop short of any intact archive so that it is recovered separately.
+        return _damaged(start, other or min(end, limit), "archive is incomplete")
+
+    if not final:
+        return _more()
+    if capped:
+        return _reject(start, "end record not found")
+    if other:
+        return _damaged(start, other, "another archive starts before the end record")
+    return _damaged(start, limit, "truncated before end record", truncated=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Convenience wrappers
+# ══════════════════════════════════════════════════════════════════════════════
+
+DELIMITERS: dict = {
+    "png":  delimit_png,
+    "jpg":  delimit_jpeg,
+    "pdf":  delimit_pdf,
+    "mp3":  delimit_mp3,
+    "gif":  delimit_gif,
+    "zip":  delimit_zip,
+    "docx": delimit_zip,
+}
+
+
+def _carve(ext: str, buf: bytes, offset: int, max_bytes: Optional[int]) -> CarveResult:
+    cap = max_bytes if max_bytes is not None else FORMAT_MAX_BYTES[ext]
+    limit = min(len(buf), offset + cap)
+    result = DELIMITERS[ext](
+        buf, offset, limit, True, limit - offset >= cap, buf.find
     )
-    return _size_check(carved, label)
+    label = f"{ext.upper()}@0x{offset:08X}: {result.message}"
+    if result.status != ACCEPT:
+        return None, label
+    size = result.end - offset
+    if size < MIN_FILE_BYTES:
+        return None, f"{label} — discarded, {size} B < {MIN_FILE_BYTES} B minimum"
+    return bytes(buf[offset:result.end]), f"{label} ({size:,} B)"
+
+
+def carve_png(buf: bytes, offset: int = 0, max_bytes: Optional[int] = None) -> CarveResult:
+    """Extract the PNG at *offset*."""
+    return _carve("png", buf, offset, max_bytes)
+
+
+def carve_jpeg(buf: bytes, offset: int = 0, max_bytes: Optional[int] = None) -> CarveResult:
+    """Extract the JPEG at *offset*."""
+    return _carve("jpg", buf, offset, max_bytes)
+
+
+def carve_pdf(buf: bytes, offset: int = 0, max_bytes: Optional[int] = None) -> CarveResult:
+    """Extract the PDF at *offset*."""
+    return _carve("pdf", buf, offset, max_bytes)
+
+
+def carve_mp3(buf: bytes, offset: int = 0, max_bytes: Optional[int] = None) -> CarveResult:
+    """Extract the MP3 at *offset*."""
+    return _carve("mp3", buf, offset, max_bytes)
+
+
+def carve_gif(buf: bytes, offset: int = 0, max_bytes: Optional[int] = None) -> CarveResult:
+    """Extract the GIF at *offset*."""
+    return _carve("gif", buf, offset, max_bytes)
+
+
+def carve_zip(buf: bytes, offset: int = 0, max_bytes: Optional[int] = None) -> CarveResult:
+    """Extract the ZIP-based archive at *offset*."""
+    return _carve("zip", buf, offset, max_bytes)

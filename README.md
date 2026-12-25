@@ -54,9 +54,12 @@ smart_autopsy/
 ├── requirements.txt            # Python dependencies
 ├── core/
 │   ├── __init__.py             # Core package initializer
+│   ├── safety.py               # Source/destination separation checks
 │   ├── scanner.py              # Module 1: Physical drive discovery & raw sector streaming
+│   ├── parsers.py              # Module 2a: Finds where each file ends
 │   └── carver.py               # Module 2: File carving engine, signature matching & hashing
-└── gui/
-    ├── __init__.py             # GUI package initializer
-    └── dashboard.py            # CustomTkinter dark-mode forensic dashboard
+├── gui/
+│   ├── __init__.py             # GUI package initializer
+│   └── dashboard.py            # CustomTkinter dark-mode forensic dashboard
+└── tests/                      # Unit and recovery tests
 ```

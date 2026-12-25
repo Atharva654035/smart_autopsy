@@ -25,18 +25,18 @@ The system is structured as an extensible pipeline:
 ┌────────────────────────────────┐
 │   Module 1: Scanner Engine     │  • lsblk --json device discovery
 │     (core/scanner.py)          │  • BLKGETSIZE64 ioctl sizing
-└───────────────┬────────────────┘  • 64 KiB chunked stream reader
+└───────────────┬────────────────┘  • Chunked, read-only streaming
                 │ (raw binary generator)
                 ▼
 ┌────────────────────────────────┐
-│   Module 2: Carver Engine      │  • Sliding-window buffer (boundary protection)
-│     (core/carver.py)           │  • Header/footer signature matching
-└───────────────┬────────────────┘  • Write-back protection gate (st_dev check)
+│   Module 2: Carver Engine      │  • Contiguous buffer (boundary protection)
+│     (core/carver.py)           │  • Header search + structural parsing
+└───────────────┬────────────────┘  • Write-back protection gate (core/safety.py)
                 │                   • Simultaneous MD5 + SHA-256 hash generation
                 ▼
 ┌────────────────────────────────┐
 │   Module 3: Forensic GUI       │  • CustomTkinter dark-mode dashboard
-│     (gui/dashboard.py)         │  • Real-time ttk.Treeview evidence table
+│     (gui/dashboard.py)         │  • ttk.Treeview evidence table
 └────────────────────────────────┘  • Thread-safe progress & control dispatch
 ```
 
@@ -46,51 +46,60 @@ The system is structured as an extensible pipeline:
 
 ### 3.1 Module 1: Data Acquisition & Raw Sector Reader (`core/scanner.py`)
 - **Device Discovery (`list_physical_drives`)**:
-  - Enumerate storage block devices via `lsblk --json -b -o NAME,PATH,SIZE,TYPE,MOUNTPOINT,MODEL,VENDOR,SERIAL,TRAN`.
-  - Filters out boot/OS loop devices and system drives while surfacing target drives with readable capacity and transport types (USB, SATA, NVMe).
+  - Enumerates block devices via `lsblk --json --bytes`, including mountpoints, parent disk, transport, serial and major/minor numbers.
+  - Lists every device and flags mounted disks and the disk running the system.
+- **Source Validation (`validate_physical_source`)**:
+  - Refuses to scan a disk that is mounted, contains the running system, or cannot be identified reliably.
+  - Repeats the check before and after opening, in case the device was swapped.
 - **Physical Sector Reader (`DriveScanner`)**:
-  - Direct binary reading via `open(path, "rb")`.
+  - Read-only access: `os.open(..., O_RDONLY)` for devices, `open(path, "rb")` for images.
   - Query device size on Linux via low-level `ioctl` using `BLKGETSIZE64` (`0x80081272`).
-  - Streams sectors in 64 KiB chunks as a Python generator (`stream_chunks()`) to ensure minimal memory overhead regardless of target drive size (e.g., 2 TB drives scan with < 100 MB RAM usage).
-  - Robust exception handling for unreadable/bad sectors and permission barriers.
+  - Streams data as a Python generator (`read_blocks()`). The default chunk is 2 MiB; the GUI uses 64 KiB. Each chunk is prefixed with the previous 4 KiB.
+  - Records and skips unreadable ranges, and stops after more than 8 consecutive read errors.
+  - EnCase images (`.E01`) are compressed and are refused; convert them to raw first.
 
 ### 3.2 Module 2: File Carver Engine (`core/carver.py`)
-- **Sliding-Window Matching**:
-  - Implements a continuous sliding buffer with 16-byte tail retention across 64 KiB chunk boundaries so magic headers and footers crossing buffer edges are not missed.
-- **Supported File Signatures**:
-  - **JPEG** (`.jpg`): `FF D8 FF E0/E1/E2/DB` ... `FF D9`
-  - **PDF** (`.pdf`): `%PDF` ... `%%EOF`
-  - **PNG** (`.png`): `\x89PNG\r\n\x1a\n` ... `IEND\xaeB\`\x82`
-  - **ZIP** (`.zip`): `PK\x03\x04` ... `PK\x05\x06`
-  - **DOCX / Office** (`.docx`): `PK\x03\x04\x14\x00\x06\x00` ... `PK\x05\x06`
-  - **MP3** (`.mp3`): `ID3` / `FF FB` frame sync
-  - **GIF** (`.gif`): `GIF87a` / `GIF89a` ... `00 3B`
-  - **BMP** (`.bmp`): `BM`
+- **Matching Across Chunk Boundaries**:
+  - Fresh bytes are appended to one contiguous buffer, so headers and file ends that cross a chunk edge are not missed.
+- **Resuming at the True End**:
+  - The parsers in `core/parsers.py` report where each file ends, and the search continues from there.
+  - A rejected or damaged candidate is searched again from just after its header, so it cannot hide the files behind it.
+  - Bytes on opposite sides of an unreadable range are never joined into one file.
+- **Supported File Signatures** (and how the end is found):
+  - **JPEG** (`.jpg`): `FF D8 FF E0/E1/E2/DB`; walks segments and all scans to `FF D9`
+  - **PDF** (`.pdf`): `%PDF`; first `%%EOF` not followed by more of the same document
+  - **PNG** (`.png`): `\x89PNG\r\n\x1a\n`; walks chunks and checks each CRC to `IEND`
+  - **ZIP** (`.zip`): `PK\x03\x04`; the full end record (`PK\x05\x06`) belonging to this archive
+  - **DOCX / Office** (`.docx`): `PK\x03\x04\x14\x00\x06\x00`; same as ZIP
+  - **MP3** (`.mp3`): `ID3` / `FF FB`; at least 3 consecutive valid frames
+  - **GIF** (`.gif`): `GIF87a` / `GIF89a`; walks blocks to the trailer
   - Headers are sorted in descending order of length so specific file formats (e.g., DOCX) take precedence over general formats (e.g., ZIP).
 - **Critical Forensic Safety Gate (`SafetyViolationError`)**:
-  - Checks filesystem device numbers (`os.stat().st_dev`) between the target device and the export folder.
+  - `core/safety.py` maps the source and the export folder to their physical disks through Linux sysfs, including partitions, RAID, device-mapper and loop devices.
+  - Refuses to continue if separation cannot be proven. A disk image must therefore be on a different physical drive from the export folder.
   - **Strictly refuses** to export carved files back onto the source evidence drive, preventing catastrophic destruction of unallocated sectors.
 - **Cryptographic Evidence Verification**:
   - Concurrently computes **MD5** and **SHA-256** checksums for every carved file.
   - Generates unique hex offset identifiers (`0x0001A400`) and metadata records (`CarvedFile`).
 - **Memory & Allocation Guard**:
-  - Implements a 50 MiB hard cap (`MAX_FILE_BYTES`) per carved file to prevent corrupt sectors from triggering runaway allocations.
+  - Per-format size caps (`FORMAT_MAX_BYTES`): JPEG 50 MiB; PNG, GIF, ZIP and DOCX 100 MiB; MP3 150 MiB; PDF 250 MiB.
+  - Files smaller than 4 KiB are discarded as fragments.
 
 ### 3.3 Forensic Dashboard GUI (`gui/dashboard.py`)
 - Built using **CustomTkinter** with a dark cybersecurity-themed interface.
 - **Top Header**: Live dynamic badge displaying execution status:
-  - 🟢 `ROOT PRIVILEGES ACTIVE` (Full raw block-device access enabled)
-  - 🟡 `IMAGE-ONLY MODE (NON-ROOT)` (Advisory indicating disk images only)
+  - 🟢 `ROOT` (full raw block-device access)
+  - 🔴 `NOT ROOT` (disk images only)
 - **Left Control Panel**:
-  - Device dropdown (auto-refreshed physical drives).
-  - Disk image file picker (`.dd`, `.img`, `.raw`, `.E01-raw`).
+  - Device dropdown (filled at startup and by the Refresh Drives button).
+  - Disk image file picker (`.dd`, `.img`, `.raw`, `.iso`, `.bin`).
   - Export directory selector.
-  - File-type checkboxes (toggle JPEG, PNG, PDF, DOCX, ZIP, etc.).
+  - File-type checkboxes (JPEG, PDF, PNG, ZIP, MP3, GIF, DOCX; at least one is required).
   - Real-time progress bar, speed indicators, and dynamic elapsed time counter.
   - Asynchronous Start / Stop controls.
 - **Right Evidence Panel**:
-  - Real-time `ttk.Treeview` styled table.
-  - Columns: File Name, Type, Offset (Hex), Size, MD5, SHA-256.
+  - `ttk.Treeview` styled table, filled when the scan ends. The file count updates during the scan.
+  - Columns: File Name, Type, Start Offset, Size, MD5 (first 8 characters), Export Path. SHA-256 is computed but not shown.
   - Alternating row styling and auto-scroll to latest carved artifact.
 - **Threading Model**:
   - File carving executes in a background daemon thread (`threading.Thread`).
@@ -99,7 +108,7 @@ The system is structured as an extensible pipeline:
 ### 3.4 Application Entry Point (`main.py`)
 - Python version verification (requires Python >= 3.9).
 - Platform constraint enforcement (Linux forensic workstation environment).
-- Dual logging configuration (console stdout + rotating log file `smart_autopsy.log`).
+- Dual logging configuration (console stdout + log file `smart_autopsy.log`).
 - Window geometry auto-centering on screen.
 
 ---
@@ -113,11 +122,14 @@ smart_autopsy/
 ├── smart_autopsy.log           # Application runtime logs
 ├── core/
 │   ├── __init__.py             # Exports DriveScanner, FileCarver, CarvedFile
+│   ├── safety.py               # Source/destination separation checks
+│   ├── parsers.py              # Module 2a: Finds where each file ends
 │   ├── scanner.py              # Module 1: Device discovery & raw byte streaming
 │   └── carver.py               # Module 2: File carving engine & hashing
-└── gui/
-    ├── __init__.py             # Exports SmartAutopsyApp
-    └── dashboard.py            # Module 3: CustomTkinter forensic dashboard
+├── gui/
+│   ├── __init__.py             # Exports SmartAutopsyApp
+│   └── dashboard.py            # Module 3: CustomTkinter forensic dashboard
+└── tests/                      # Run with: python3 -m unittest discover -s tests
 ```
 
 ---
@@ -171,10 +183,10 @@ sudo /home/kali/smart_autopsy/.venv/bin/python3 main.py
 
 | Milestone | Status | Details |
 |---|:---:|---|
-| **Module 1: Data Acquisition** | ✅ Complete | Block device discovery via `lsblk`, size calculation, 64 KiB raw sector streaming. |
-| **Module 2: File Carver** | ✅ Complete | Sliding-window header/footer parsing, 8 file types, 50MB file cap, MD5/SHA-256 calculation. |
-| **Forensic Safety Enforcement** | ✅ Complete | Target write-back prevention gate using `os.stat().st_dev`. |
-| **GUI Dashboard Integration** | ✅ Complete | Dark theme CustomTkinter interface, real-time results table, async scan threading. |
+| **Module 1: Data Acquisition** | ✅ Complete | Block device discovery via `lsblk`, size calculation, read-only raw sector streaming. |
+| **Module 2: File Carver** | ✅ Complete | Structural parsing, 7 file types, per-format size caps, MD5/SHA-256 calculation. |
+| **Forensic Safety Enforcement** | ✅ Complete | Write-back prevention by comparing physical backing devices. |
+| **GUI Dashboard Integration** | ✅ Complete | Dark theme CustomTkinter interface, results table, async scan threading. |
 | **Logging & Error Handling** | ✅ Complete | Dual-logging to console and `smart_autopsy.log`, non-root advisory warnings. |
 | **Linux Environment Compatibility**| ✅ Complete | Resolved Kali PEP 668 virtual environment execution and `sudo` path resolution. |
 

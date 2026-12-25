@@ -40,14 +40,28 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PIL import Image
 
 import customtkinter as ctk
 
-from core.scanner import DriveScanner, list_physical_drives
-from core.carver  import CarvedFile, FileCarver, SafetyViolationError
+from core.scanner import (
+    DriveScanner,
+    UnreadableRange,
+    is_block_device_path,
+    is_ewf_image,
+    list_physical_drives,
+    validate_physical_source,
+)
+from core.carver  import (
+    _SIGNATURES,
+    CarveScanFailure,
+    CarvedFile,
+    FileCarver,
+    SafetyViolationError,
+)
+from core.safety import SafetyCheckError, assess_source_output
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CustomTkinter global theme
@@ -140,7 +154,7 @@ class SmartAutopsyApp(ctk.CTk):
         self._total_bytes:   int  = 0
         self._carved_count:  int  = 0
         self._session_start: float = 0.0
-        self._drives:        List[Dict[str, str]] = []
+        self._drives:        List[Dict[str, object]] = []
 
         # StringVars
         self._target_var:    tk.StringVar = tk.StringVar(value="")
@@ -318,7 +332,7 @@ class SmartAutopsyApp(ctk.CTk):
         filter_grid.pack(fill="x", pady=(4, 12))
 
         self._type_vars: Dict[str, tk.BooleanVar] = {}
-        types = ["JPEG", "PDF", "PNG", "ZIP", "MP3", "GIF", "DOCX", "BMP"]
+        types = ["JPEG", "PDF", "PNG", "ZIP", "MP3", "GIF", "DOCX"]
         for idx, ftype in enumerate(types):
             var = tk.BooleanVar(value=True)
             self._type_vars[ftype] = var
@@ -508,8 +522,18 @@ class SmartAutopsyApp(ctk.CTk):
 
         labels = []
         for d in self._drives:
-            mounted = f" [mounted: {d['mountpoint']}]" if d["mountpoint"] else ""
-            label   = f"{d['path']}  {d['human_size']}  {d['model']}{mounted}"
+            label = (
+                f"{d['path']}  {d['human_size']}  "
+                f"{d['vendor']} {d['model']}  {d['type']}"
+            )
+            if d.get("is_usb"):
+                label += "  USB"
+            if not d.get("mount_status_known"):
+                label += "  [mount status unknown]"
+            elif d.get("mounted"):
+                label += "  [mounted]"
+            else:
+                label += "  [unmounted]"
             labels.append(label)
 
         if not labels:
@@ -526,13 +550,31 @@ class SmartAutopsyApp(ctk.CTk):
         match = next((d for d in self._drives if d["path"] == path), None)
 
         if match:
-            self._target_var.set(match["path"])
-            mp = match["mountpoint"] or "not mounted"
+            path = str(match["path"])
+            self._target_var.set(path)
+            mounts = tuple(match.get("physical_mountpoints", ()))
+            if not match.get("mount_status_known"):
+                mount_status = "UNKNOWN (scan disabled)"
+            elif mounts:
+                mount_status = "mounted: " + ", ".join(mounts)
+            else:
+                mount_status = "unmounted"
+            vendor_model = " ".join(
+                part for part in (str(match.get("vendor") or ""), str(match.get("model") or ""))
+                if part
+            ) or "not reported"
+            transport = str(match.get("transport") or "not reported").upper()
+            if not match.get("system_status_known"):
+                system_status = "unknown (scan disabled)"
+            else:
+                system_status = "YES — running system disk" if match.get("is_system") else "no"
             info = (
-                f"Path: {match['path']}\n"
+                f"Path: {path}  |  Physical disk: {match.get('physical_path') or 'unknown'}\n"
                 f"Size: {match['human_size']} ({match['size_bytes']} B)\n"
-                f"Type: {match['type'].upper()}  |  Mount: {mp}\n"
-                f"Model: {match['model'] or '—'}"
+                f"Type: {str(match['type']).upper()}  |  Transport: {transport}\n"
+                f"Mount status: {mount_status}\n"
+                f"Vendor / model: {vendor_model}\n"
+                f"Running system disk: {system_status}"
             )
             self._target_info.configure(text=info, text_color=C["fg_primary"])
             self._check_dest_safety()
@@ -544,7 +586,7 @@ class SmartAutopsyApp(ctk.CTk):
         path = filedialog.askopenfilename(
             title="Select Forensic Disk Image",
             filetypes=[
-                ("Disk Images", "*.dd *.img *.raw *.iso *.bin *.E01"),
+                ("Disk Images", "*.dd *.img *.raw *.iso *.bin"),
                 ("All Files",   "*.*"),
             ],
         )
@@ -572,7 +614,7 @@ class SmartAutopsyApp(ctk.CTk):
             self._check_dest_safety()
 
     def _check_dest_safety(self) -> bool:
-        """Validate that destination is not on the same device as the source."""
+        """Validate source/output separation without creating destination files."""
         target = self._target_var.get()
         dest   = self._dest_var.get()
 
@@ -581,25 +623,14 @@ class SmartAutopsyApp(ctk.CTk):
             return True
 
         try:
-            os.makedirs(dest, exist_ok=True)
-            src_dev  = os.stat(target).st_dev if os.path.exists(target) else None
-            dest_dev = os.stat(dest).st_dev   if os.path.exists(dest)   else None
-
-            if src_dev and dest_dev and src_dev == dest_dev:
-                self._dest_warn.configure(
-                    text="⚠ SAME DEVICE as source — choose a different drive!",
-                    text_color=C["fg_danger"],
-                )
-                return False
-            else:
-                self._dest_warn.configure(
-                    text="✔ Safe destination — different device.",
-                    text_color=C["fg_success"],
-                )
-                return True
-        except OSError:
-            self._dest_warn.configure(text="")
-            return True
+            assessment = assess_source_output(target, dest)
+        except (OSError, SafetyCheckError) as exc:
+            self._dest_warn.configure(text=f"⚠ Unsafe destination: {exc}", text_color=C["fg_danger"])
+            return False
+        self._dest_warn.configure(
+            text="✔ Separate storage verified.", text_color=C["fg_success"]
+        )
+        return bool(assessment.summary)
 
     # ──────────────────────────────────────────────────────────────────────
     # Scan lifecycle
@@ -623,17 +654,55 @@ class SmartAutopsyApp(ctk.CTk):
             messagebox.showerror("Missing Destination", "Please choose an export directory.")
             return
 
-        if not self._check_dest_safety():
+        signatures = self._selected_signatures()
+        if not signatures:
             messagebox.showerror(
-                "Safety Violation",
-                "The destination directory is on the same device as the source.\n\n"
-                "Carving to the source drive would destroy evidence.\n"
-                "Choose a destination on a different drive.",
+                "No File Types Selected", "Select at least one file type to recover."
             )
             return
 
+        device_info: Optional[Dict[str, object]] = None
+        if is_block_device_path(target):
+            try:
+                device_info = validate_physical_source(target)
+            except SafetyCheckError as exc:
+                messagebox.showerror("Unsafe Physical Source", str(exc))
+                return
+        else:
+            try:
+                is_ewf = is_ewf_image(target)
+            except OSError as exc:
+                messagebox.showerror("Cannot Read Image", str(exc))
+                return
+            if is_ewf:
+                messagebox.showerror(
+                    "Unsupported Image Format",
+                    "This is an EnCase (E01) image. Its contents are compressed, so "
+                    "it cannot be scanned directly.\n\nConvert it to a raw image "
+                    "first, for example with:\n    ewfexport -t output -f raw image.E01",
+                )
+                return
+
+        if not self._check_dest_safety():
+            messagebox.showerror(
+                "Safety Violation",
+                self._dest_warn.cget("text"),
+            )
+            return
+
+        try:
+            preflight = assess_source_output(target, dest)
+        except (OSError, SafetyCheckError) as exc:
+            messagebox.showerror("Safety Check Failed", str(exc))
+            return
+        if device_info is not None:
+            if not self._confirm_physical_device(device_info, preflight.summary):
+                return
+        elif not messagebox.askokcancel("Storage Safety Preflight", preflight.summary):
+            return
+
         # Check root for block devices
-        if target.startswith("/dev/") and os.geteuid() != 0:
+        if device_info is not None and os.geteuid() != 0:
             messagebox.showerror(
                 "Insufficient Privileges",
                 "Reading a raw block device requires root privileges.\n\n"
@@ -654,21 +723,22 @@ class SmartAutopsyApp(ctk.CTk):
         self._tree.delete(*self._tree.get_children())
         self._table_count_label.configure(text="0 files recovered")
 
-        # Build carver with active file types
-        active_types = {k.lower() for k, v in self._type_vars.items() if v.get()}
-        from core.carver import _SIGNATURES  # local import to filter by selection
-        filtered_sigs = [(ext, variants) for ext, variants in _SIGNATURES
-                         if ext.lower() in active_types
-                         or ext.lower() == "jpg" and "jpeg" in active_types]
-        self._carver = FileCarver(signatures=filtered_sigs if filtered_sigs else None)
+        self._carver = FileCarver(signatures=signatures)
 
         # Launch background thread
         self._scan_thread = threading.Thread(
             target=self._scan_worker,
-            args=(target, dest),
+            args=(target, dest, device_info, device_info is not None),
             daemon=True,
         )
         self._scan_thread.start()
+
+    def _selected_signatures(self) -> list:
+        """Return the signature entries for the ticked file types."""
+        active = {name.lower() for name, var in self._type_vars.items() if var.get()}
+        if "jpeg" in active:
+            active.add("jpg")
+        return [(ext, variants) for ext, variants in _SIGNATURES if ext in active]
 
     def _stop_scan(self) -> None:
         """Signal the carver to stop after the current chunk."""
@@ -677,10 +747,43 @@ class SmartAutopsyApp(ctk.CTk):
         self._status_var.set("Stop requested — finishing current block…")
         self._btn_stop.configure(state="disabled")
 
-    def _scan_worker(self, target: str, dest: str) -> None:
+    @staticmethod
+    def _confirm_physical_device(
+        device: Dict[str, object], storage_summary: str
+    ) -> bool:
+        """Ask the operator to verify the exact physical source before scanning."""
+        vendor_model = " ".join(
+            str(part) for part in (device.get("vendor"), device.get("model")) if part
+        ) or "not reported"
+        transport = str(device.get("transport") or "unknown").upper()
+        body = (
+            f"Source device: {device.get('path')}\n"
+            f"Capacity: {device.get('human_size')} ({device.get('size_bytes')} bytes)\n"
+            f"Device type: {str(device.get('type') or 'unknown').upper()} / {transport}\n"
+            f"Vendor / model: {vendor_model}\n"
+            "Mount status: unmounted\n\n"
+            "The source will be opened read-only by the operating system. This is "
+            "software read-only access and does not provide hardware-level write protection. "
+            "Use a hardware write blocker when hardware-level protection is required.\n\n"
+            + storage_summary
+        )
+        return messagebox.askokcancel("Confirm Physical Source Device", body)
+
+    def _scan_worker(
+        self,
+        target: str,
+        dest: str,
+        expected_device: Optional[Dict[str, object]] = None,
+        expected_source_is_block_device: Optional[bool] = None,
+    ) -> None:
         """Background thread: runs carve_stream and posts results to the UI."""
         try:
-            scanner = DriveScanner(target_path=target, chunk_size=65536)
+            scanner = DriveScanner(
+                target_path=target,
+                chunk_size=65536,
+                expected_device=expected_device,
+                expected_source_is_block_device=expected_source_is_block_device,
+            )
             self._total_bytes = scanner.get_total_size()
 
             results = self._carver.carve_stream(  # type: ignore[union-attr]
@@ -689,16 +792,30 @@ class SmartAutopsyApp(ctk.CTk):
                 progress_callback=self._on_progress,
             )
 
-            # Post completion to UI thread
-            self.after(0, self._on_scan_complete, results, None)
+            if self._carver.last_scan_cancelled:  # type: ignore[union-attr]
+                status = "cancelled"
+            elif scanner.unreadable_ranges:
+                status = "partial"
+            else:
+                status = "completed"
+            self.after(
+                0, self._on_scan_complete, results, None, status,
+                tuple(scanner.unreadable_ranges),
+            )
+
+        except CarveScanFailure as exc:
+            self.after(
+                0, self._on_scan_complete, list(exc.recovered_files), str(exc),
+                "failed", exc.unreadable_ranges,
+            )
 
         except SafetyViolationError as exc:
-            self.after(0, self._on_scan_complete, [], str(exc))
+            self.after(0, self._on_scan_complete, [], str(exc), "failed")
         except PermissionError:
             self.after(0, self._on_scan_complete, [],
-                "Permission denied.  Restart with sudo.")
+                "Permission denied.  Restart with sudo.", "failed")
         except Exception as exc:  # noqa: BLE001
-            self.after(0, self._on_scan_complete, [], f"Unexpected error: {exc}")
+            self.after(0, self._on_scan_complete, [], f"Unexpected error: {exc}", "failed")
 
     def _on_progress(self, bytes_scanned: int, total_bytes: int, carved_count: int) -> None:
         """Called from the scan thread — marshals UI update to main thread."""
@@ -731,30 +848,67 @@ class SmartAutopsyApp(ctk.CTk):
             f"Speed: {self._human(int(speed))}/s"
         )
 
-    def _on_scan_complete(self, results: List[CarvedFile], error: Optional[str]) -> None:
+    def _on_scan_complete(
+        self,
+        results: List[CarvedFile],
+        error: Optional[str],
+        scan_status: str = "completed",
+        unreadable_ranges: Tuple[UnreadableRange, ...] = (),
+    ) -> None:
         """Runs on the main thread when the scan thread exits."""
         self._is_scanning = False
         self._btn_start.configure(state="normal")
         self._btn_stop.configure(state="disabled")
-        self._progress.set(1.0 if not error else 0.0)
+        if scan_status == "completed":
+            self._progress.set(1.0)
 
-        if error:
-            messagebox.showerror("Scan Error", error)
-            self._status_var.set(f"Error: {error[:80]}")
-            return
-
-        # Populate results table
+        # Preserve artifacts recovered before a partial or failed scan.
         for cf in results:
             self._add_table_row(cf)
+        self._table_count_label.configure(text=f"{len(results)} files recovered")
 
         elapsed = time.monotonic() - self._session_start if self._session_start else 0
         m, s    = divmod(int(elapsed), 60)
         h, m    = divmod(m, 60)
-        self._status_var.set(
-            f"Scan complete — {len(results)} file(s) recovered in "
-            f"{h:02d}:{m:02d}:{s:02d}."
+        range_details = "\n".join(
+            f"0x{item.offset:X} + {item.length} bytes ({item.error})"
+            for item in unreadable_ranges
         )
-        self._table_count_label.configure(text=f"{len(results)} files recovered")
+
+        if scan_status == "partial":
+            self._status_var.set(
+                f"Partial scan — {len(results)} file(s) recovered; unreadable source regions found."
+            )
+            message = (
+                f"The scan continued, but {len(unreadable_ranges)} source region(s) "
+                "could not be read. The listed recovered files were preserved.\n\n"
+                + range_details
+            )
+            messagebox.showwarning("Partial Scan", message)
+        elif scan_status == "cancelled":
+            self._status_var.set(
+                f"Scan cancelled — {len(results)} file(s) recovered; source was not fully scanned."
+            )
+            if unreadable_ranges:
+                messagebox.showwarning(
+                    "Cancelled Partial Scan",
+                    "The scan was cancelled before completion. These source regions "
+                    "also could not be read:\n\n" + range_details,
+                )
+        elif scan_status == "failed":
+            self._status_var.set(
+                f"Scan failed — {len(results)} file(s) recovered before the fatal error."
+            )
+            details = error or "Fatal source read error."
+            if unreadable_ranges:
+                details += "\n\nUnreadable source regions:\n" + range_details
+            details += f"\n\n{len(results)} previously recovered file(s) remain listed and saved."
+            messagebox.showerror("Scan Failed", details)
+        else:
+            self._status_var.set(
+                f"Scan complete — {len(results)} file(s) recovered in "
+                f"{h:02d}:{m:02d}:{s:02d}."
+            )
 
     # ──────────────────────────────────────────────────────────────────────
     # Table helpers

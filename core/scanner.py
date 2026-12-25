@@ -21,8 +21,9 @@ for two concerns:
                          the entire medium into memory.
 
 Root access is mandatory for physical block devices (/dev/sdX, /dev/nvme0n1,
-etc.).  Disk image files (.dd, .img, .raw, .E01-raw) can be read as a normal
-user if file permissions allow.
+etc.).  Raw disk image files (.dd, .img, .raw) can be read as a normal user if
+file permissions allow.  EnCase images (.E01) are compressed containers and must
+be converted to raw first.
 
 Performance Notes (v2.2 — Zero-Skip Sliding Window)
 ────────────────────────────────────────────────────
@@ -48,12 +49,17 @@ OS     : Linux (util-linux ≥ 2.36 required for lsblk --json)
 from __future__ import annotations
 
 import json
+import errno
 import logging
 import os
+import stat
 import struct
 import subprocess
 import sys
+from dataclasses import dataclass
 from typing import Dict, Generator, List, Optional, Tuple
+
+from .safety import SafetyCheckError, block_device_backing_devices, system_backing_devices
 
 # fcntl and ctypes are Linux-only; guard so the module can be imported on
 # Windows (e.g. for unit testing on developer machines without a Linux VM).
@@ -105,6 +111,10 @@ READ_BLOCK_SIZE: int = CHUNK_SIZE
 # (signature begins in the last byte of chunk N) is captured.
 OVERLAP_SIZE: int = 4096                # 4 KiB — 1 sector block
 
+# Stop after a bounded run of consecutive EIOs so a removed or failed device
+# cannot cause an unbounded sequence of skipped ranges.
+MAX_CONSECUTIVE_READ_ERRORS: int = 8
+
 # Backward-compat alias (previous value was 64 B; new value is 4 KiB).
 MAX_HEADER_SIZE: int = OVERLAP_SIZE
 
@@ -148,6 +158,21 @@ def _bytes_to_human(n: int) -> str:
     return f"{value:.2f} PiB"
 
 
+def _make_device_number(major: int, minor: int) -> int:
+    """Portable helper for mocked Linux major/minor values in unit tests."""
+    maker = getattr(os, "makedev", None)
+    return maker(major, minor) if maker else (major << 8) | minor
+
+
+def _device_number_parts(device_number: int) -> Tuple[int, int]:
+    """Return major/minor using host helpers or the small Linux test encoding."""
+    major_getter = getattr(os, "major", None)
+    minor_getter = getattr(os, "minor", None)
+    if major_getter and minor_getter:
+        return major_getter(device_number), minor_getter(device_number)
+    return (device_number >> 8) & 0xFFF, device_number & 0xFF
+
+
 def _blkgetsize64(fd: int) -> int:
     """Return the size of an open block device in bytes using BLKGETSIZE64 ioctl.
 
@@ -175,7 +200,7 @@ def _blkgetsize64(fd: int) -> int:
 # Device Discovery
 # ══════════════════════════════════════════════════════════════════════════════
 
-def list_physical_drives() -> List[Dict[str, str]]:
+def list_physical_drives() -> List[Dict[str, object]]:
     """Enumerate all connected block devices via ``lsblk``.
 
     Executes ``lsblk -J -b -o NAME,SIZE,TYPE,MODEL,PATH,MOUNTPOINT`` and
@@ -209,7 +234,8 @@ def list_physical_drives() -> List[Dict[str, str]]:
         "lsblk",
         "--json",                           # machine-parseable JSON
         "--bytes",                          # report sizes in raw bytes
-        "--output", "NAME,SIZE,TYPE,MODEL,PATH,MOUNTPOINT",
+        "--output",
+        "NAME,PATH,SIZE,TYPE,MODEL,VENDOR,TRAN,SERIAL,MOUNTPOINTS,PKNAME,MAJ:MIN,RO",
     ]
 
     log.debug("Running: %s", " ".join(cmd))
@@ -240,44 +266,237 @@ def list_physical_drives() -> List[Dict[str, str]]:
             f"Raw output was:\n{result.stdout[:500]}"
         ) from exc
 
-    devices: List[Dict[str, str]] = []
+    devices: List[Dict[str, object]] = []
 
-    def _walk(nodes: List[dict]) -> None:
-        """Recursively walk the lsblk device tree."""
+    def _mounts(node: dict) -> Tuple[List[str], bool]:
+        key = "mountpoints" if "mountpoints" in node else "mountpoint"
+        if key not in node:
+            return [], False
+        value = node.get(key)
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if item], True
+        if isinstance(value, str) and value.strip():
+            return [value.strip()], True
+        return [], True
+
+    def _walk(
+        nodes: List[dict],
+        physical_path: str = "",
+        parent_metadata: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Recursively walk lsblk records while preserving disk ancestry."""
         for node in nodes:
             dev_type: str = (node.get("type") or "").strip().lower()
+            path = (node.get("path") or "").strip()
+            node_physical_path = path if dev_type == "disk" and path else physical_path
+            own_mountpoints, mount_status_known = _mounts(node)
+            metadata = {
+                "vendor": (node.get("vendor") or "").strip()
+                or str((parent_metadata or {}).get("vendor", "")),
+                "model": (node.get("model") or "").strip()
+                or str((parent_metadata or {}).get("model", "")),
+                "serial": (node.get("serial") or "").strip()
+                or str((parent_metadata or {}).get("serial", "")),
+                "transport": (node.get("tran") or "").strip().lower()
+                or str((parent_metadata or {}).get("transport", "")),
+            }
 
             if dev_type in _ACCEPTED_TYPES:
                 raw_size: int = int(node.get("size") or 0)
-                record: Dict[str, str] = {
-                    "name":       (node.get("name")       or "").strip(),
-                    "path":       (node.get("path")       or "").strip(),
+                transport = metadata["transport"]
+                record: Dict[str, object] = {
+                    "name": (node.get("name") or "").strip(),
+                    "path": path,
                     "size_bytes": str(raw_size),
+                    "capacity_known": "size" in node and node.get("size") is not None,
                     "human_size": _bytes_to_human(raw_size),
-                    "model":      (node.get("model")      or "").strip(),
-                    "type":       dev_type,
-                    "mountpoint": (node.get("mountpoint") or "").strip(),
+                    "model": metadata["model"],
+                    "vendor": metadata["vendor"],
+                    "serial": metadata["serial"],
+                    "transport": transport,
+                    "is_usb": transport == "usb",
+                    "type": dev_type,
+                    "mountpoint": own_mountpoints[0] if own_mountpoints else "",
+                    "mountpoints": tuple(own_mountpoints),
+                    "physical_path": node_physical_path or path,
+                    "physical_mountpoints": tuple(own_mountpoints),
+                    "mounted": bool(own_mountpoints),
+                    "mount_status_known": mount_status_known,
+                    "major_minor": (node.get("maj:min") or "").strip(),
+                    "readonly": str(node.get("ro") or "0").strip() == "1",
+                    "identity_known": False,
+                    "is_system": False,
+                    "system_status_known": False,
                 }
                 devices.append(record)
                 log.debug(
                     "Found %-6s  %-12s  %s  %s",
-                    dev_type, record["path"], record["human_size"], record["model"],
+                    dev_type, path, record["human_size"], record["model"],
                 )
 
-            # Recurse into children (partitions, LVM volumes, etc.)
             children: List[dict] = node.get("children") or []
             if children:
-                _walk(children)
+                _walk(children, node_physical_path or physical_path, metadata)
 
     _walk(payload.get("blockdevices") or [])
+
+    # Aggregate child partition mounts onto the whole-disk record and siblings.
+    by_physical_path: Dict[str, List[Dict[str, object]]] = {}
+    for record in devices:
+        key = str(record.get("physical_path") or "")
+        by_physical_path.setdefault(key, []).append(record)
+    for records in by_physical_path.values():
+        mountpoints = tuple(sorted({
+            str(mountpoint)
+            for record in records
+            for mountpoint in record.get("mountpoints", ())
+        }))
+        status_known = all(bool(record.get("mount_status_known")) for record in records)
+        for record in records:
+            record["physical_mountpoints"] = mountpoints
+            record["mounted"] = bool(mountpoints)
+            record["mount_status_known"] = status_known
+
+    try:
+        system_devices = system_backing_devices()
+    except SafetyCheckError as exc:
+        log.warning("System disk identity unavailable: %s", exc)
+        system_devices = None
+
+    for record in devices:
+        path = str(record.get("path") or "")
+        if not path:
+            continue
+        try:
+            identities = block_device_backing_devices(path)
+            record["identity_known"] = bool(record.get("major_minor"))
+            if system_devices is not None:
+                record["is_system"] = bool(identities.intersection(system_devices))
+                record["system_status_known"] = True
+        except (OSError, SafetyCheckError) as exc:
+            log.warning("Device identity unavailable for %s: %s", path, exc)
 
     log.info("Device discovery complete: %d device(s) found.", len(devices))
     return devices
 
 
+def is_block_device_path(path: str) -> bool:
+    """Return whether *path* currently resolves to a block-device node."""
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def is_ewf_image(path: str) -> bool:
+    """Return whether *path* is an EnCase/EWF container (.E01, .Ex01, .L01).
+
+    These store the disk in compressed blocks, so scanning them as raw bytes
+    would silently miss nearly everything.
+    """
+    with open(path, "rb") as handle:
+        magic = handle.read(8)
+    return magic in (
+        b"EVF\x09\x0d\x0a\xff\x00",
+        b"LVF\x09\x0d\x0a\xff\x00",
+        b"EVF2\x0d\x0a\x81\x00",
+        b"LEF2\x0d\x0a\x81\x00",
+    )
+
+
+def physical_device_snapshot(record: Dict[str, object]) -> Tuple[str, ...]:
+    """Stable-enough lsblk identity tuple used when revalidating before open."""
+    return (
+        str(record.get("major_minor") or ""),
+        str(record.get("serial") or ""),
+        str(record.get("size_bytes") or ""),
+        str(record.get("vendor") or ""),
+        str(record.get("model") or ""),
+        str(record.get("physical_path") or ""),
+        str(record.get("transport") or ""),
+    )
+
+
+def validate_physical_source(path: str) -> Dict[str, object]:
+    """Re-discover and fail closed unless a block source is unmounted and safe."""
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        raise SafetyCheckError(f"Cannot verify physical source {path}: {exc}") from exc
+    if not stat.S_ISBLK(info.st_mode):
+        raise SafetyCheckError(f"Selected physical source is not a block device: {path}")
+
+    major, minor = _device_number_parts(info.st_rdev)
+    expected_major_minor = f"{major}:{minor}"
+    real_path = os.path.realpath(path)
+    try:
+        records = list_physical_drives()
+    except Exception as exc:
+        raise SafetyCheckError(f"Cannot verify current block-device inventory: {exc}") from exc
+
+    record = next((item for item in records if item.get("path") == real_path), None)
+    if record is None:
+        raise SafetyCheckError(
+            f"Device {real_path} is no longer present in the current block-device inventory."
+        )
+    if not record.get("identity_known") or record.get("major_minor") != expected_major_minor:
+        raise SafetyCheckError(
+            f"Device identity for {real_path} is missing or changed; refusing to scan."
+        )
+    if not record.get("capacity_known"):
+        raise SafetyCheckError(f"Capacity for {real_path} is unknown; refusing to scan.")
+    if not record.get("physical_path"):
+        raise SafetyCheckError(f"Cannot determine the parent disk for {real_path}.")
+    if not record.get("mount_status_known"):
+        raise SafetyCheckError(
+            f"Mount status for {real_path} and its partitions is unknown; refusing to scan."
+        )
+    if record.get("mounted"):
+        mounts = ", ".join(record.get("physical_mountpoints", ()))
+        physical_path = str(record.get("physical_path") or real_path)
+        partitions = [
+            str(item.get("path")) for item in records
+            if item.get("physical_path") == physical_path and item.get("type") == "part"
+        ]
+        partition_text = ", ".join(partitions) if partitions else physical_path
+        raise SafetyCheckError(
+            f"Cannot scan {real_path}: one or more partitions on {physical_path} are mounted "
+            f"({mounts}). Unmount them manually first, for example: sudo umount "
+            f"{partition_text}. Smart Autopsy will not unmount devices automatically."
+        )
+    if not record.get("system_status_known"):
+        raise SafetyCheckError(
+            "The running system disk could not be identified reliably; "
+            f"refusing to scan {real_path}."
+        )
+    if record.get("is_system"):
+        raise SafetyCheckError(
+            f"Cannot scan {real_path}: it contains the running system. "
+            "Select a separate external device."
+        )
+    return record
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # DriveScanner
 # ══════════════════════════════════════════════════════════════════════════════
+
+@dataclass(frozen=True)
+class UnreadableRange:
+    """A source range that could not be read, with the underlying error."""
+
+    offset: int
+    length: int
+    error: str
+
+
+class ScanReadError(OSError):
+    """Fatal scan read error, retaining every unreadable range seen so far."""
+
+    def __init__(self, message: str, unreadable_ranges: List[UnreadableRange]) -> None:
+        super().__init__(message)
+        self.unreadable_ranges = tuple(unreadable_ranges)
+
 
 class DriveScanner:
     """Low-level raw sector reader for a physical block device or disk image.
@@ -295,8 +514,8 @@ class DriveScanner:
     chunk_size : int
         Number of bytes read per OS read call (default ``CHUNK_SIZE`` = 2 MiB).
     overlap_size : int
-        Number of bytes retained from the tail of each chunk and prepended to
-        the next (default ``OVERLAP_SIZE`` = 4 KiB).  This is the zero-skip
+        Number of bytes retained from all bytes read so far and prepended to
+        the next window (default ``OVERLAP_SIZE`` = 4 KiB).  This is the zero-skip
         guarantee: any signature split at the chunk boundary is captured.
     is_block_device : bool
         True if ``target_path`` refers to a ``/dev/`` block device.
@@ -313,7 +532,7 @@ class DriveScanner:
 
     ``global_disk_offset`` tracks the byte position of the *first byte of the
     incoming_chunk* (never includes the overlap prefix itself).  After yielding,
-    ``overlap_bytes`` is updated to ``incoming_chunk[-overlap_size:]`` and
+    ``overlap_bytes`` is updated to the tail of the combined buffer and
     ``global_disk_offset`` is advanced by ``len(incoming_chunk)`` — exactly once
     per chunk, preventing double-counting or sector skipping.
 
@@ -346,7 +565,13 @@ class DriveScanner:
         target_path: str,
         chunk_size: int = CHUNK_SIZE,
         overlap_size: int = OVERLAP_SIZE,
+        expected_device: Optional[Dict[str, object]] = None,
+        expected_source_is_block_device: Optional[bool] = None,
     ) -> None:
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than zero")
+        if overlap_size < 0:
+            raise ValueError("overlap_size cannot be negative")
         if not os.path.exists(target_path):
             raise FileNotFoundError(
                 f"Target not found: '{target_path}'\n"
@@ -356,11 +581,30 @@ class DriveScanner:
         self.target_path:  str  = os.path.realpath(target_path)
         self.chunk_size:   int  = chunk_size
         self.overlap_size: int  = overlap_size
-        self.is_block_device: bool = self.target_path.startswith("/dev/")
+        self.is_block_device: bool = stat.S_ISBLK(os.stat(self.target_path).st_mode)
+        if (expected_source_is_block_device is not None
+                and self.is_block_device != expected_source_is_block_device):
+            raise SafetyCheckError(
+                f"Source type changed for {self.target_path}; refusing to scan."
+            )
+        self._expected_device_identity: Optional[Tuple[str, ...]] = None
+        if self.is_block_device:
+            current_device = validate_physical_source(self.target_path)
+            if (expected_device is not None
+                    and physical_device_snapshot(expected_device)
+                    != physical_device_snapshot(current_device)):
+                raise SafetyCheckError(
+                    f"Device identity changed after confirmation for {self.target_path}; "
+                    "refusing to scan. Refresh the device list and confirm again."
+                )
+            self._expected_device_identity = physical_device_snapshot(
+                expected_device or current_device
+            )
 
         # Lazily opened file descriptor; None until first read_blocks() call
         self._fd: Optional[int]     = None   # low-level OS fd (block devices)
         self._fh: Optional[object]  = None   # Python file object (image files)
+        self.unreadable_ranges: List[UnreadableRange] = []
 
         log.info(
             "DriveScanner ready  target='%s'  chunk=%s  overlap=%s  block_device=%s",
@@ -453,7 +697,7 @@ class DriveScanner:
 
         # Block device path ─ try BLKGETSIZE64 ioctl first
         try:
-            fd = os.open(self.target_path, os.O_RDONLY | os.O_NONBLOCK)
+            fd = self._open_validated_block_device()
             try:
                 size = _blkgetsize64(fd)
                 log.debug(
@@ -513,8 +757,8 @@ class DriveScanner:
             where ``global_disk_offset`` is the absolute position of
             ``incoming_chunk[0]`` on the medium.
 
-        3.  After the yield, ``overlap_bytes`` is updated to
-            ``incoming_chunk[-overlap_size:]`` and ``global_disk_offset`` is
+        3.  After the yield, ``overlap_bytes`` is updated to the final
+            ``overlap_size`` bytes of the combined window and ``global_disk_offset`` is
             advanced by ``len(incoming_chunk)`` — exactly once, preventing
             double-counting or sector skipping.
 
@@ -544,18 +788,29 @@ class DriveScanner:
         ------
         PermissionError
             If the process lacks the required privileges to open the device.
+        ScanReadError
+            If a fatal read error occurs. EIO ranges are recorded and skipped
+            one chunk at a time, with a finite consecutive-error limit.
         OSError
-            For any other I/O failure (bad sector, device removed mid-scan, …).
+            For open or initial seek failures before streaming begins.
         """
+        if start_offset < 0:
+            raise ValueError("start_offset cannot be negative")
+        if num_blocks is not None and num_blocks < 0:
+            raise ValueError("num_blocks cannot be negative")
         self._open()
+
+        self.unreadable_ranges = []
+        total_size = self.get_total_size()
 
         # global_disk_offset: absolute position of the first byte of the NEXT
         # OS read.  Advanced by len(incoming_chunk) only — never by len(buffer).
         global_disk_offset: int = start_offset
         blocks_yielded: int = 0
+        consecutive_read_errors: int = 0
 
-        # overlap_bytes: last overlap_size bytes of the previous incoming_chunk.
-        # Prepended to each new read to bridge the chunk boundary.
+        # overlap_bytes: the last overlap_size bytes of all bytes read so far.
+        # Retaining from the combined window handles repeated short OS reads.
         overlap_bytes: bytes = b""
 
         try:
@@ -582,10 +837,53 @@ class DriveScanner:
                     break
 
                 # ── Read one full chunk from the device / image ────────────
-                if self._fh is not None:
-                    incoming_chunk: bytes = self._fh.read(self.chunk_size)   # type: ignore[union-attr]
-                else:
-                    incoming_chunk = os.read(self._fd, self.chunk_size)      # type: ignore[arg-type]
+                try:
+                    if self._fh is not None:
+                        incoming_chunk: bytes = self._fh.read(self.chunk_size)   # type: ignore[union-attr]
+                    else:
+                        incoming_chunk = os.read(self._fd, self.chunk_size)      # type: ignore[arg-type]
+                except OSError as exc:
+                    remaining = total_size - global_disk_offset if total_size >= 0 else self.chunk_size
+                    failed_length = min(self.chunk_size, remaining)
+                    if failed_length <= 0:
+                        failed_length = self.chunk_size
+                    unreadable = UnreadableRange(
+                        offset=global_disk_offset,
+                        length=failed_length,
+                        error=str(exc),
+                    )
+                    self.unreadable_ranges.append(unreadable)
+                    consecutive_read_errors += 1
+                    blocks_yielded += 1
+
+                    if (exc.errno == errno.EIO
+                            and consecutive_read_errors <= MAX_CONSECUTIVE_READ_ERRORS):
+                        next_offset = global_disk_offset + failed_length
+                        try:
+                            if self._fh is not None:
+                                self._fh.seek(next_offset)  # type: ignore[union-attr]
+                            else:
+                                os.lseek(self._fd, next_offset, os.SEEK_SET)  # type: ignore[arg-type]
+                        except OSError as seek_error:
+                            raise ScanReadError(
+                                f"Unable to continue after unreadable range at "
+                                f"0x{global_disk_offset:X}: {seek_error}",
+                                self.unreadable_ranges,
+                            ) from seek_error
+                        log.warning(
+                            "Skipping unreadable source range offset=0x%X length=%d: %s",
+                            unreadable.offset, unreadable.length, unreadable.error,
+                        )
+                        global_disk_offset = next_offset
+                        overlap_bytes = b""
+                        continue
+
+                    raise ScanReadError(
+                        f"Fatal read error at offset 0x{global_disk_offset:X}: {exc}",
+                        self.unreadable_ranges,
+                    ) from exc
+
+                consecutive_read_errors = 0
 
                 if not incoming_chunk:
                     log.debug(
@@ -601,14 +899,14 @@ class DriveScanner:
                 yield window_start_offset, buffer
 
                 # ── Advance sliding state ──────────────────────────────────
-                # Overlap = last overlap_size bytes of the FRESH chunk only.
-                # Offset counter advances by len(incoming_chunk), never by len(buffer).
+                # Retain the combined tail so short reads accumulate enough
+                # context to bridge signatures across multiple read calls.
+                # Offset counter advances by fresh bytes only.
                 chunk_len: int = len(incoming_chunk)
-                overlap_bytes = (
-                    incoming_chunk[-self.overlap_size:]
-                    if chunk_len >= self.overlap_size
-                    else incoming_chunk
-                )
+                if self.overlap_size == 0:
+                    overlap_bytes = b""
+                else:
+                    overlap_bytes = buffer[-self.overlap_size:]
                 global_disk_offset += chunk_len
                 blocks_yielded += 1
 
@@ -636,6 +934,34 @@ class DriveScanner:
     # Internal open / close helpers
     # ──────────────────────────────────────────────────────────────────────
 
+    def _open_validated_block_device(self) -> int:
+        """Open a revalidated block source read-only and verify the opened node."""
+        current_device = validate_physical_source(self.target_path)
+        current_identity = physical_device_snapshot(current_device)
+        if current_identity != self._expected_device_identity:
+            raise SafetyCheckError(
+                f"Device identity changed before opening {self.target_path}; refusing to scan."
+            )
+        major_text, minor_text = str(current_device["major_minor"]).split(":", 1)
+        expected_rdev = _make_device_number(int(major_text), int(minor_text))
+        fd = os.open(
+            self.target_path,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        try:
+            opened = os.fstat(fd)
+            after_open = validate_physical_source(self.target_path)
+            if (not stat.S_ISBLK(opened.st_mode)
+                    or opened.st_rdev != expected_rdev
+                    or physical_device_snapshot(after_open) != self._expected_device_identity):
+                raise SafetyCheckError(
+                    f"Device identity changed while opening {self.target_path}; refusing to scan."
+                )
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+
     def _open(self) -> None:
         """Open the target in read-only binary mode (idempotent).
 
@@ -652,12 +978,9 @@ class DriveScanner:
 
         try:
             if self.is_block_device:
-                self._fd = os.open(
-                    self.target_path,
-                    os.O_RDONLY | os.O_NONBLOCK,
-                )
+                self._fd = self._open_validated_block_device()
                 log.debug(
-                    "Opened block device '%s' (fd=%d).",
+                    "Opened block device '%s' read-only (fd=%d).",
                     self.target_path, self._fd,
                 )
             else:
