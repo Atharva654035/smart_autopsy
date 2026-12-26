@@ -38,6 +38,8 @@ import hashlib
 import logging
 import os
 import time
+import zipfile
+import zlib
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
@@ -53,6 +55,7 @@ from .parsers import (
     MIN_FILE_BYTES as _PARSER_MIN_BYTES,
     MAX_FILE_BYTES as _PARSER_MAX_BYTES,
 )
+from .ownership import hand_over, invoking_user, make_export_dir
 from .safety import SafetyCheckError, assess_source_output
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -87,6 +90,9 @@ _GENERIC_MAX_BYTES: int = 100 * 1024 * 1024
 
 # Extensions whose header also starts every entry inside the archive.
 _ZIP_FAMILY: frozenset = frozenset({"zip", "docx"})
+
+# Archives that unpack to more than this are not test-read (ZIP bombs).
+_ZIP_VERIFY_MAX_BYTES: int = 1024 * 1024 * 1024
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Signature table
@@ -176,7 +182,12 @@ class CarvedFile:
     export_path: str   = ""         # absolute path of the written file
     md5:         str   = ""         # MD5 of recovered bytes
     sha256:      str   = ""         # SHA-256 of recovered bytes
+    intact:      bool  = True       # False when damage was detected
     timestamp:   float = field(default_factory=time.time)
+
+    @property
+    def condition(self) -> str:
+        return "OK" if self.intact else "Suspect"
 
     def to_dict(self) -> Dict[str, str]:
         return {
@@ -187,6 +198,7 @@ class CarvedFile:
             "path":        self.export_path,
             "md5":         self.md5,
             "sha256":      self.sha256,
+            "condition":   self.condition,
         }
 
 
@@ -272,7 +284,20 @@ def _delimit_by_footer(
         return ParseResult(NEED_MORE, "footer not found yet")
     if capped:
         return ParseResult(REJECT, "footer not found", start, start + 1)
-    return ParseResult(ACCEPT, "footer missing", limit, limit, True)
+    return ParseResult(ACCEPT, "footer missing", limit, limit, True, False)
+
+
+def _zip_contents_ok(path: str) -> bool:
+    """Return False if an entry in the archive fails its checksum."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            if sum(item.file_size for item in archive.infolist()) > _ZIP_VERIFY_MAX_BYTES:
+                return True
+            return archive.testzip() is None
+    except (RuntimeError, NotImplementedError):
+        return True    # encrypted or unsupported compression: cannot be checked
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError):
+        return False
 
 
 def _is_blank_chunk(data: bytes) -> bool:
@@ -413,7 +438,8 @@ class FileCarver:
         """
         # ── Pre-flight checks ──────────────────────────────────────────────
         self._assert_safe_output(scanner, output_dir)
-        os.makedirs(output_dir, exist_ok=True)
+        owner = invoking_user()
+        make_export_dir(output_dir, owner)
         # Re-resolve after directory creation in case the path crossed a mount
         # point or symlink boundary between preflight and export setup.
         self._assert_safe_output(scanner, output_dir)
@@ -471,16 +497,20 @@ class FileCarver:
                 _last_ui_t     = now
                 _last_ui_bytes = bytes_scanned
 
-        def _write_file(ext: str, offset: int, data: bytearray) -> None:
-            """Hash *data*, write it to a new file and record it."""
+        def _write_file(ext: str, offset: int, data: bytearray, intact: bool) -> None:
+            """Hash *data*, write it to a new file and record it.
+
+            Files known to be damaged get "_suspect" in their name.
+            """
             nonlocal file_counter
             md5, sha256 = _hash_bytes(data)
             fpath = ""
             created = False
+            suffix = "" if intact else "_suspect"
             try:
                 # O_EXCL makes creation fail instead of truncating an existing file.
                 while True:
-                    fname = f"recovered_{file_counter:05d}.{ext}"
+                    fname = f"recovered_{file_counter:05d}{suffix}.{ext}"
                     fpath = os.path.join(output_dir, fname)
                     try:
                         fd = os.open(
@@ -494,6 +524,8 @@ class FileCarver:
                 created = True
                 with os.fdopen(fd, "wb") as fout:
                     fout.write(data)
+                    if owner is not None:
+                        hand_over(fout.fileno(), owner)
             except OSError as exc:
                 log.error("Failed to write carved file '%s': %s", fpath, exc)
                 if created:
@@ -502,6 +534,17 @@ class FileCarver:
                     except OSError:
                         pass
                 return
+
+            if intact and ext in _ZIP_FAMILY and not _zip_contents_ok(fpath):
+                intact = False
+                renamed = f"recovered_{file_counter:05d}_suspect.{ext}"
+                target = os.path.join(output_dir, renamed)
+                if not os.path.exists(target):
+                    try:
+                        os.rename(fpath, target)
+                        fname, fpath = renamed, target
+                    except OSError as exc:
+                        log.warning("Could not rename '%s': %s", fpath, exc)
 
             file_counter += 1
             cf = CarvedFile(
@@ -514,6 +557,7 @@ class FileCarver:
                 export_path = fpath,
                 md5         = md5,
                 sha256      = sha256,
+                intact      = intact,
             )
             carved_files.append(cf)
             log.info(
@@ -602,7 +646,9 @@ class FileCarver:
                             "bytes that follow it are unavailable.", ext, offset,
                         )
                     else:
-                        _write_file(ext, offset, pending.data[start:result.end])
+                        _write_file(
+                            ext, offset, pending.data[start:result.end], result.intact
+                        )
                 scan_from = pending.base + result.resume
                 if only_one:
                     break

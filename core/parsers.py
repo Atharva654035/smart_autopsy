@@ -82,7 +82,8 @@ class ParseResult(NamedTuple):
     ``resume`` is where header searching continues.  It equals ``end`` for a
     file whose end is certain, and falls just after ``start`` otherwise, so an
     uncertain candidate can never hide the files that follow it.
-    ``truncated`` marks files that simply ran out of input.
+    ``truncated`` marks files that simply ran out of input.  ``intact`` is False
+    when the structure shows that part of the file is missing or wrong.
     """
 
     status: str
@@ -90,6 +91,7 @@ class ParseResult(NamedTuple):
     end: int = 0
     resume: int = 0
     truncated: bool = False
+    intact: bool = True
 
 
 def _more() -> ParseResult:
@@ -105,7 +107,7 @@ def _intact(end: int, message: str) -> ParseResult:
 
 
 def _damaged(start: int, end: int, message: str, truncated: bool = False) -> ParseResult:
-    return ParseResult(ACCEPT, message, end, start + 1, truncated)
+    return ParseResult(ACCEPT, message, end, start + 1, truncated, False)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -390,7 +392,10 @@ def delimit_mp3(buf, start: int, limit: int, final: bool,
             # Resume inside the last frame: if the audio was cut short, that
             # frame's stated length overlaps the start of the next file.
             # Resuming any earlier would match the remaining frames again.
-            return ParseResult(ACCEPT, f"{frames} frames", end, last + 4, at_limit)
+            whole = last + (_parse_mp3_frame_header(buf, last) or 0) <= limit
+            return ParseResult(
+                ACCEPT, f"{frames} frames", end, last + 4, at_limit, whole
+            )
         pos += 1
 
     if not final and limit < audio + window:

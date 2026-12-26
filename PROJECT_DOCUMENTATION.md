@@ -84,6 +84,11 @@ The system is structured as an extensible pipeline:
 - **Memory & Allocation Guard**:
   - Per-format size caps (`FORMAT_MAX_BYTES`): JPEG 50 MiB; PNG, GIF, ZIP and DOCX 100 MiB; MP3 150 MiB; PDF 250 MiB.
   - Files smaller than 4 KiB are discarded as fragments.
+- **Condition of Recovered Files**:
+  - Files with detected damage get `_suspect` in their name and `Suspect` in the table.
+  - PNG and ZIP/DOCX contents are verified by checksum. JPEG, GIF, PDF and MP3 have no checksum, so `OK` only means that their structure is complete; overwritten or fragmented data inside can go unnoticed.
+- **Ownership (`core/ownership.py`)**:
+  - Under `sudo`, recovered files are handed to the user who ran `sudo`, and the default export folder is in that user's home.
 
 ### 3.3 Forensic Dashboard GUI (`gui/dashboard.py`)
 - Built using **CustomTkinter** with a dark cybersecurity-themed interface.
@@ -99,7 +104,7 @@ The system is structured as an extensible pipeline:
   - Asynchronous Start / Stop controls.
 - **Right Evidence Panel**:
   - `ttk.Treeview` styled table, filled when the scan ends. The file count updates during the scan.
-  - Columns: File Name, Type, Start Offset, Size, MD5 (first 8 characters), Export Path. SHA-256 is computed but not shown.
+  - Columns: File Name, Type, Start Offset, Size, Condition, MD5 (first 8 characters), Export Path. SHA-256 is computed but not shown.
   - Alternating row styling and auto-scroll to latest carved artifact.
 - **Threading Model**:
   - File carving executes in a background daemon thread (`threading.Thread`).
@@ -123,6 +128,7 @@ smart_autopsy/
 ├── core/
 │   ├── __init__.py             # Exports DriveScanner, FileCarver, CarvedFile
 │   ├── safety.py               # Source/destination separation checks
+│   ├── ownership.py            # Gives recovered files to the sudo user
 │   ├── parsers.py              # Module 2a: Finds where each file ends
 │   ├── scanner.py              # Module 1: Device discovery & raw byte streaming
 │   └── carver.py               # Module 2: File carving engine & hashing

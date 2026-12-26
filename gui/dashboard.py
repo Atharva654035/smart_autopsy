@@ -61,6 +61,7 @@ from core.carver  import (
     FileCarver,
     SafetyViolationError,
 )
+from core.ownership import default_export_dir
 from core.safety import SafetyCheckError, assess_source_output
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -125,6 +126,7 @@ TABLE_COLS = [
     ("Type",         1,  60),
     ("Start Offset", 2, 110),
     ("Size",         1,  80),
+    ("Condition",    1,  80),
     ("MD5 (8 char)", 2, 100),
     ("Export Path",  4, 220),
 ]
@@ -159,7 +161,7 @@ class SmartAutopsyApp(ctk.CTk):
         # StringVars
         self._target_var:    tk.StringVar = tk.StringVar(value="")
         self._dest_var:      tk.StringVar = tk.StringVar(
-            value=os.path.expanduser("~/smart_autopsy_exports")
+            value=default_export_dir()
         )
         self._status_var:    tk.StringVar = tk.StringVar(value="Ready — select a target and destination.")
         self._elapsed_var:   tk.StringVar = tk.StringVar(value="00:00:00")
@@ -905,9 +907,11 @@ class SmartAutopsyApp(ctk.CTk):
             details += f"\n\n{len(results)} previously recovered file(s) remain listed and saved."
             messagebox.showerror("Scan Failed", details)
         else:
+            suspect = sum(not cf.intact for cf in results)
+            note = f" {suspect} marked Suspect (damaged or incomplete)." if suspect else ""
             self._status_var.set(
                 f"Scan complete — {len(results)} file(s) recovered in "
-                f"{h:02d}:{m:02d}:{s:02d}."
+                f"{h:02d}:{m:02d}:{s:02d}.{note}"
             )
 
     # ──────────────────────────────────────────────────────────────────────
@@ -925,6 +929,7 @@ class SmartAutopsyApp(ctk.CTk):
                 cf.file_type,
                 cf.offset_hex,
                 cf.human_size,
+                cf.condition,
                 cf.md5[:8] + "…",
                 cf.export_path,
             ),

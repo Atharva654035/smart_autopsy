@@ -189,6 +189,57 @@ class TestExactFileEnds(unittest.TestCase):
         self.assertEqual(carve_mp3(audio + PAD)[0], audio)
 
 
+class TestCondition(unittest.TestCase):
+    def test_only_damaged_files_are_marked_suspect(self):
+        for whole in (_jpeg(), _zip(), _pdf(), _gif(), _mp3(), _make_minimal_png()):
+            _, names = _carve(PAD + whole + PAD)
+            self.assertEqual([n for n in names if "_suspect" in n], [])
+        _, names = _carve(PAD + _jpeg()[:-3000] + PAD)
+        self.assertEqual(names, ["recovered_00001_suspect.jpg"])
+
+    def test_zip_with_overwritten_contents_is_suspect(self):
+        damaged = bytearray(_zip())
+        damaged[1000:2000] = b"\x11" * 1000
+        found, names = _carve(PAD + bytes(damaged) + PAD)
+        self.assertEqual(names, ["recovered_00001_suspect.zip"])
+        self.assertEqual(found[0][2], bytes(damaged))
+
+
+class TestOwnership(unittest.TestCase):
+    USER = (1000, 1001, "/home/kali")
+
+    def test_files_and_new_folders_go_to_the_sudo_user(self):
+        root = tempfile.mkdtemp(prefix="sa_owner_")
+        image = _write_temp_file(_make_minimal_png())
+        output = os.path.join(root, "new", "export")
+        try:
+            with mock.patch("core.carver.invoking_user", return_value=self.USER), \
+                    mock.patch("core.ownership.os.chown", create=True) as chown, \
+                    mock.patch.object(FileCarver, "_assert_safe_output"):
+                results = FileCarver().carve_stream(DriveScanner(image), output)
+            self.assertEqual(len(results), 1)
+            targets = [call.args[0] for call in chown.call_args_list]
+            self.assertEqual(targets[:2], [os.path.join(root, "new"), output])
+            self.assertIsInstance(targets[2], int)   # the recovered file
+            self.assertTrue(all(c.args[1:] == (1000, 1001) for c in chown.call_args_list))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+            os.remove(image)
+
+    def test_sudo_user_is_detected(self):
+        from core import ownership
+
+        entry = mock.Mock(pw_uid=1000, pw_gid=1001, pw_dir="/home/kali")
+        pwd = mock.Mock(getpwuid=mock.Mock(return_value=entry))
+        with mock.patch.dict("sys.modules", {"pwd": pwd}), \
+                mock.patch.object(os, "geteuid", lambda: 0, create=True):
+            with mock.patch.dict(os.environ, {"SUDO_UID": "1000"}):
+                self.assertEqual(ownership.invoking_user(), self.USER)
+                self.assertTrue(ownership.default_export_dir().startswith("/home/kali"))
+            with mock.patch.dict(os.environ, {"SUDO_UID": "0", "PKEXEC_UID": ""}):
+                self.assertIsNone(ownership.invoking_user())
+
+
 class TestStopping(unittest.TestCase):
     def test_stop_keeps_files_already_found(self):
         png = _make_minimal_png()
