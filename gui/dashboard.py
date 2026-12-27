@@ -39,6 +39,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+from dataclasses import replace
+from datetime import datetime
 from tkinter import filedialog, messagebox
 from typing import Dict, List, Optional, Tuple
 
@@ -62,6 +64,7 @@ from core.carver  import (
     SafetyViolationError,
 )
 from core.ownership import default_export_dir
+from core.report import CaseInfo, ReportError, ScanRecord, generate_report
 from core.safety import SafetyCheckError, assess_source_output
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -138,6 +141,9 @@ TABLE_COLS = [
 
 class SmartAutopsyApp(ctk.CTk):
     """Main application window for Smart Autopsy."""
+
+    # Details of the current or latest scan, for the report.
+    _scan_record: Optional[ScanRecord] = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -415,6 +421,15 @@ class SmartAutopsyApp(ctk.CTk):
             font=FONT_SMALL, text_color=C["fg_secondary"],
         )
         self._table_count_label.pack(side="right", padx=14)
+
+        self._btn_report = ctk.CTkButton(
+            phdr, text="Generate Report",
+            width=130, height=28, corner_radius=6, font=FONT_SMALL,
+            fg_color=C["btn_browse"], hover_color=C["btn_browse_hv"],
+            state="disabled",   # until a scan has ended
+            command=self._open_report_dialog,
+        )
+        self._btn_report.pack(side="right")
 
         # ttk.Treeview inside a CTkScrollableFrame wrapper frame
         tree_outer = ctk.CTkFrame(panel, fg_color=C["bg_card"], corner_radius=0)
@@ -716,7 +731,16 @@ class SmartAutopsyApp(ctk.CTk):
         self._is_scanning   = True
         self._carved_count  = 0
         self._bytes_scanned = 0
+        self._total_bytes   = 0
         self._session_start = time.monotonic()
+        self._scan_record   = ScanRecord(
+            source_path=target,
+            device=device_info,
+            output_dir=dest,
+            file_types=tuple(ext.upper() for ext, _ in signatures),
+            started_at=datetime.now().astimezone(),
+        )
+        self._btn_report.configure(state="disabled")
         self._progress.set(0)
         self._status_var.set("Initialising scanner…")
 
@@ -861,6 +885,23 @@ class SmartAutopsyApp(ctk.CTk):
         self._is_scanning = False
         self._btn_start.configure(state="normal")
         self._btn_stop.configure(state="disabled")
+        if self._scan_record is not None:
+            self._scan_record = replace(
+                self._scan_record,
+                finished_at=datetime.now().astimezone(),
+                duration_seconds=time.monotonic() - self._session_start,
+                status=scan_status,
+                source_size=self._total_bytes if self._total_bytes > 0 else None,
+                # A failed scan may end before its first progress update.
+                bytes_scanned=(
+                    None if scan_status == "failed" and not self._bytes_scanned
+                    else self._bytes_scanned
+                ),
+                error=error,
+                unreadable_ranges=tuple(unreadable_ranges),
+                files=tuple(results),
+            )
+            self._btn_report.configure(state="normal")
         if scan_status == "completed":
             self._progress.set(1.0)
 
@@ -913,6 +954,11 @@ class SmartAutopsyApp(ctk.CTk):
                 f"Scan complete — {len(results)} file(s) recovered in "
                 f"{h:02d}:{m:02d}:{s:02d}.{note}"
             )
+
+    def _open_report_dialog(self) -> None:
+        """Ask for the case details of the latest scan's report."""
+        if self._scan_record is not None and not self._is_scanning:
+            ReportDialog(self, self._scan_record)
 
     # ──────────────────────────────────────────────────────────────────────
     # Table helpers
@@ -967,3 +1013,142 @@ class SmartAutopsyApp(ctk.CTk):
                 return f"{int(value)} {s}" if s == "B" else f"{value:.1f} {s}"
             value /= 1024.0
         return f"{value:.1f} PiB"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ReportDialog
+# ══════════════════════════════════════════════════════════════════════════════
+
+class ReportDialog(ctk.CTkToplevel):
+    """Collects case details and writes the report for one finished scan."""
+
+    def __init__(self, app: SmartAutopsyApp, record: ScanRecord) -> None:
+        super().__init__(app)
+        self._record = record
+        self._busy   = False
+
+        self.title("Generate Investigation Report")
+        self.geometry("560x560")
+        self.minsize(480, 520)
+        self.configure(fg_color=C["bg_panel"])
+        self.transient(app)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        # Packed first so the buttons stay visible in a small window.
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.pack(side="bottom", fill="x", padx=18, pady=(6, 16))
+        self._btn_generate = ctk.CTkButton(
+            buttons, text="Generate Report", height=36, font=FONT_LABEL,
+            fg_color=C["btn_start"], hover_color=C["btn_start_hv"],
+            command=self._generate,
+        )
+        self._btn_generate.pack(side="right")
+        self._btn_close = ctk.CTkButton(
+            buttons, text="Close", height=36, width=80, font=FONT_LABEL,
+            fg_color=C["bg_input"], hover_color=C["border"],
+            command=self._close,
+        )
+        self._btn_close.pack(side="right", padx=8)
+        self._status = ctk.CTkLabel(
+            buttons, text="", font=FONT_SMALL, text_color=C["fg_secondary"], anchor="w",
+        )
+        self._status.pack(side="left", fill="x", expand=True)
+
+        form = ctk.CTkFrame(self, fg_color="transparent")
+        form.pack(fill="both", expand=True, padx=18, pady=(8, 0))
+
+        self._case_entry = self._entry(form, "CASE ID (OPTIONAL)")
+        self._investigator_entry = self._entry(form, "INVESTIGATOR (OPTIONAL)")
+
+        SmartAutopsyApp._section_label(form, "INVESTIGATION NOTES (OPTIONAL)")
+        self._notes = ctk.CTkTextbox(
+            form, height=110, font=FONT_SMALL, fg_color=C["bg_input"],
+            text_color=C["fg_primary"], border_width=1, border_color=C["border"],
+        )
+        self._notes.pack(fill="both", expand=True)
+
+        SmartAutopsyApp._section_label(form, "FORMAT")
+        formats = ctk.CTkFrame(form, fg_color="transparent")
+        formats.pack(fill="x")
+        self._format_vars: Dict[str, tk.BooleanVar] = {}
+        for name in ("pdf", "json"):
+            var = self._format_vars[name] = tk.BooleanVar(self, value=True)
+            ctk.CTkCheckBox(
+                formats, text=name.upper(), variable=var, font=FONT_SMALL,
+                text_color=C["fg_primary"], fg_color=C["btn_browse"],
+                hover_color=C["btn_browse_hv"], border_color=C["border"],
+            ).pack(side="left")
+
+        SmartAutopsyApp._section_label(form, "SAVE REPORT IN")
+        row = ctk.CTkFrame(form, fg_color="transparent")
+        row.pack(fill="x")
+        self._dest_var = tk.StringVar(self, value=record.output_dir or "")
+        ctk.CTkEntry(
+            row, textvariable=self._dest_var, height=34, font=FONT_SMALL,
+            fg_color=C["bg_input"], border_color=C["border"], text_color=C["fg_primary"],
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ctk.CTkButton(
+            row, text="…", width=36, height=34, font=FONT_LABEL,
+            fg_color=C["btn_browse"], hover_color=C["btn_browse_hv"],
+            command=self._browse,
+        ).pack(side="left")
+
+        # A window can only be grabbed once it is on screen.
+        self.wait_visibility()
+        self.grab_set()
+
+    @staticmethod
+    def _entry(parent: ctk.CTkFrame, label: str) -> ctk.CTkEntry:
+        SmartAutopsyApp._section_label(parent, label)
+        entry = ctk.CTkEntry(
+            parent, height=34, font=FONT_SMALL, fg_color=C["bg_input"],
+            border_color=C["border"], text_color=C["fg_primary"],
+        )
+        entry.pack(fill="x")
+        return entry
+
+    def _browse(self) -> None:
+        path = filedialog.askdirectory(
+            parent=self, title="Select Report Folder", initialdir=self._dest_var.get(),
+        )
+        if path:
+            self._dest_var.set(path)
+
+    def _close(self) -> None:
+        if not self._busy:
+            self.destroy()
+
+    def _generate(self) -> None:
+        """Read the form and write the report in a background thread."""
+        case = CaseInfo(
+            case_id=self._case_entry.get(),
+            investigator=self._investigator_entry.get(),
+            notes=self._notes.get("1.0", "end-1c"),
+        )
+        formats = [name for name, var in self._format_vars.items() if var.get()]
+        self._set_busy(True)
+        threading.Thread(
+            target=self._worker, args=(case, formats, self._dest_var.get()), daemon=True,
+        ).start()
+
+    def _worker(self, case: CaseInfo, formats: List[str], destination: str) -> None:
+        try:
+            paths, error = generate_report(self._record, case, formats, destination), None
+        except ReportError as exc:
+            paths, error = [], str(exc)
+        self.after(0, self._finished, paths, error)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        self._btn_generate.configure(state=state)
+        self._btn_close.configure(state=state)
+        self._status.configure(text="Generating report…" if busy else "")
+
+    def _finished(self, paths: List[str], error: Optional[str]) -> None:
+        self._set_busy(False)
+        if error is not None:
+            messagebox.showerror("Report Not Generated", error, parent=self)
+            return
+        messagebox.showinfo("Report Generated", "Saved to:\n\n" + "\n".join(paths), parent=self)
+        self.destroy()

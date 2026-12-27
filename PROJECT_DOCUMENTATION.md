@@ -110,7 +110,14 @@ The system is structured as an extensible pipeline:
   - File carving executes in a background daemon thread (`threading.Thread`).
   - Thread-safe UI updates use `widget.after()` callbacks to prevent GUI freezing.
 
-### 3.4 Application Entry Point (`main.py`)
+### 3.4 Investigation Reports (`core/report.py`)
+- **Generate Report** becomes available when a scan has completed, been cancelled or failed. It writes a PDF, a JSON file or both, with an optional case ID, investigator name and notes.
+- Covers the source, scan times, bytes scanned, errors, unreadable regions, and every recovered file with its offset, status, MD5 and full SHA-256.
+- Hashes are copied from the scan and recovered files are never opened. Unavailable values are shown as "Unavailable" (`null` in JSON).
+- Reports are refused on the evidence source's storage, or if the scanned device is mounted, disconnected or replaced. Existing files are never overwritten.
+- A report covers the latest scan in the current session only. It is not a chain-of-custody record.
+
+### 3.5 Application Entry Point (`main.py`)
 - Python version verification (requires Python >= 3.9).
 - Platform constraint enforcement (Linux forensic workstation environment).
 - Dual logging configuration (console stdout + log file `smart_autopsy.log`).
@@ -128,6 +135,7 @@ smart_autopsy/
 ├── core/
 │   ├── __init__.py             # Exports DriveScanner, FileCarver, CarvedFile
 │   ├── safety.py               # Source/destination separation checks
+│   ├── report.py               # PDF and JSON investigation reports
 │   ├── ownership.py            # Gives recovered files to the sudo user
 │   ├── parsers.py              # Module 2a: Finds where each file ends
 │   ├── scanner.py              # Module 1: Device discovery & raw byte streaming
@@ -206,4 +214,4 @@ sudo /home/kali/smart_autopsy/.venv/bin/python3 main.py
 2. **Module 5: Shannon Entropy & Encryption Analysis**:
    - Graph entropy across drive sectors to visualize encrypted containers vs plain unallocated space.
 3. **Module 6: Forensic Evidence Reporting**:
-   - Generate automated PDF/HTML/JSON investigation reports with investigator notes, timestamps, case numbers, and cryptographic verification hashes for legal proceedings.
+   - PDF and JSON reports are complete (see 3.4). HTML reports are not implemented.

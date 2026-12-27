@@ -7,6 +7,7 @@ customtkinter>=5.2.0
 recoverpy>=2.0.0
 numpy>=1.26.0
 pillow>=10.0.0
+reportlab>=4.0.0
 
 # ─────────────────────────────────────────────────────────────────────────────
 # System-Level Dependencies (Debian/Ubuntu/Kali — install via apt FIRST)
