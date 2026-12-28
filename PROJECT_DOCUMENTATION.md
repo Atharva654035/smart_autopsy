@@ -115,9 +115,25 @@ The system is structured as an extensible pipeline:
 - Covers the source, scan times, bytes scanned, errors, unreadable regions, and every recovered file with its offset, status, MD5 and full SHA-256.
 - Hashes are copied from the scan and recovered files are never opened. Unavailable values are shown as "Unavailable" (`null` in JSON).
 - Reports are refused on the evidence source's storage, or if the scanned device is mounted, disconnected or replaced. Existing files are never overwritten.
+- Also includes the investigation ID, scan diagnostics and the audit history up to the moment of generation, with the same data in both formats.
+- PDF pages carry the project logo (`assets/logo.png`), a faint logo watermark, a header, a footer and page numbers. If the logo file is missing, the project name is used instead.
 - A report covers the latest scan in the current session only. It is not a chain-of-custody record.
 
-### 3.5 Application Entry Point (`main.py`)
+### 3.5 Investigation Audit Log (`core/audit.py`)
+- Each scan attempt is one investigation with its own ID (`INV-…`). It starts when **Start Forensic Scan** passes the basic form checks, and ends when the next scan starts, the scan is refused, or the application closes.
+- Events are appended to `~/.local/share/smart_autopsy/audit_log.jsonl` (in the real user's home under `sudo`), one JSON object per line: timestamp, investigation ID, sequence number, event, result, description and details. They also appear in the terminal log.
+- Records source selection, safety checks, scan start and end, read errors, each recovered file and its hashes, exports, diagnostics and reports, including failures and cancellations.
+- An investigation left open by a crash is closed, and marked as failed if it was scanning, the next time the application starts.
+- **Audit History** in the header shows every past investigation, read-only.
+- The application only appends to the file, but the log is **not tamper-proof**: anyone who can write to the file can change it. Gaps in the numbering and damaged lines are reported.
+
+### 3.6 Smart Scan Diagnostics (`core/diagnostics.py`)
+- Runs after every scan, using only what the scan recorded. It never opens the source or restarts a scan.
+- Gives an overall health (Good, Needs attention, Serious problems), findings by severity, and next steps. Each finding is marked as confirmed or as a possible explanation.
+- Covers failed, cancelled and incomplete scans, unreadable areas (critical above 1% of the source), files that could not be saved, damaged or skipped files, and file types that were not searched.
+- The health line above the results table opens the details.
+
+### 3.7 Application Entry Point (`main.py`)
 - Python version verification (requires Python >= 3.9).
 - Platform constraint enforcement (Linux forensic workstation environment).
 - Dual logging configuration (console stdout + log file `smart_autopsy.log`).
@@ -136,6 +152,8 @@ smart_autopsy/
 │   ├── __init__.py             # Exports DriveScanner, FileCarver, CarvedFile
 │   ├── safety.py               # Source/destination separation checks
 │   ├── report.py               # PDF and JSON investigation reports
+│   ├── audit.py                # Append-only investigation audit log
+│   ├── diagnostics.py          # Explains problems found in a finished scan
 │   ├── ownership.py            # Gives recovered files to the sudo user
 │   ├── parsers.py              # Module 2a: Finds where each file ends
 │   ├── scanner.py              # Module 1: Device discovery & raw byte streaming

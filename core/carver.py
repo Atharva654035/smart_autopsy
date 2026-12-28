@@ -362,6 +362,10 @@ class FileCarver:
     def __init__(self, signatures: Optional[List[Tuple[str, List[Tuple[bytes, bytes]]]]] = None) -> None:
         self.stop_flag:  bool = False
         self.last_scan_cancelled: bool = False
+        # Facts about the latest scan that its result list does not show.
+        self.write_errors:       List[str] = []   # files found but not saved
+        self.skipped_small:      int = 0          # fragments under MIN_FILE_BYTES
+        self.skipped_incomplete: int = 0          # cut off by a gap or by stopping
 
         # Build header lookup from the provided or default signature table
         if signatures is not None:
@@ -407,6 +411,7 @@ class FileCarver:
         scanner:           DriveScanner,
         output_dir:        str,
         progress_callback: Optional[Callable[[int, int, int], None]] = None,
+        file_callback:     Optional[Callable[[CarvedFile], None]] = None,
     ) -> List[CarvedFile]:
         """Carve recoverable files from the DriveScanner byte stream.
 
@@ -421,6 +426,9 @@ class FileCarver:
             Called as ``progress_callback(bytes_scanned, total_bytes,
             carved_count)`` after processing each chunk.  Runs in the same
             thread as the carver — keep it non-blocking.
+        file_callback : callable | None
+            Called with each CarvedFile right after it has been saved, in the
+            same thread.  It must not raise.
 
         Returns
         -------
@@ -452,6 +460,7 @@ class FileCarver:
 
         total_bytes:  int = scanner.get_total_size()   # -1 if unknowable
         self.last_scan_cancelled = False
+        self.write_errors, self.skipped_small, self.skipped_incomplete = [], 0, 0
         bytes_scanned: int = 0
         carved_files: List[CarvedFile] = []
 
@@ -528,6 +537,7 @@ class FileCarver:
                         hand_over(fout.fileno(), owner)
             except OSError as exc:
                 log.error("Failed to write carved file '%s': %s", fpath, exc)
+                self.write_errors.append(f"{ext.upper()} at 0x{offset:08X}: {exc}")
                 if created:
                     try:
                         os.unlink(fpath)
@@ -564,6 +574,8 @@ class FileCarver:
                 "Carved: %s  %s  @ %s  md5=%s",
                 fname, cf.human_size, cf.offset_hex, md5[:8] + "…",
             )
+            if file_callback is not None:
+                file_callback(cf)
             _maybe_notify()
 
         def _next_header(index: int) -> Tuple[int, Optional[bytes]]:
@@ -639,8 +651,10 @@ class FileCarver:
                         zip_skip_to = pending.base + result.end
                     length = result.end - start
                     if length < MIN_FILE_BYTES:
+                        self.skipped_small += 1
                         log.debug("Discarding %d B fragment", length)
                     elif result.truncated and not capped and not keep_truncated:
+                        self.skipped_incomplete += 1
                         log.warning(
                             "Discarding incomplete %s candidate at 0x%X: the source "
                             "bytes that follow it are unavailable.", ext, offset,

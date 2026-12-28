@@ -34,6 +34,8 @@ Python : 3.9+
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import sys
 import threading
@@ -48,6 +50,8 @@ from PIL import Image
 
 import customtkinter as ctk
 
+from core import audit
+from core.audit import AuditLog
 from core.scanner import (
     DriveScanner,
     UnreadableRange,
@@ -63,9 +67,22 @@ from core.carver  import (
     FileCarver,
     SafetyViolationError,
 )
+from core.diagnostics import (
+    CONFIRMED,
+    CRITICAL,
+    HEALTH_ATTENTION,
+    HEALTH_GOOD,
+    HEALTH_PROBLEMS,
+    INFO,
+    WARNING,
+    Diagnosis,
+    diagnose,
+)
 from core.ownership import default_export_dir
 from core.report import CaseInfo, ReportError, ScanRecord, generate_report
 from core.safety import SafetyCheckError, assess_source_output
+
+log = logging.getLogger("smart_autopsy.dashboard")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CustomTkinter global theme
@@ -134,6 +151,21 @@ TABLE_COLS = [
     ("Export Path",  4, 220),
 ]
 
+HEALTH_COLORS = {
+    HEALTH_GOOD:      C["fg_success"],
+    HEALTH_ATTENTION: C["fg_warning"],
+    HEALTH_PROBLEMS:  C["fg_danger"],
+}
+
+# How each scan outcome is recorded in the audit log.
+SCAN_OUTCOMES = {
+    "completed": (audit.SCAN_COMPLETED, audit.SUCCESS,   "The scan completed."),
+    "partial":   (audit.SCAN_COMPLETED, audit.WARNING,
+                  "The scan completed, but some areas could not be read."),
+    "cancelled": (audit.SCAN_CANCELLED, audit.CANCELLED, "The scan was stopped by the user."),
+    "failed":    (audit.SCAN_FAILED,    audit.FAILURE,   "The scan failed."),
+}
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # SmartAutopsyApp
@@ -144,6 +176,9 @@ class SmartAutopsyApp(ctk.CTk):
 
     # Details of the current or latest scan, for the report.
     _scan_record: Optional[ScanRecord] = None
+    _audit:       Optional[AuditLog]   = None
+    _diagnosis:   Optional[Diagnosis]  = None
+    _closing:     bool = False   # close the window once the scan has stopped
 
     def __init__(self) -> None:
         super().__init__()
@@ -180,6 +215,17 @@ class SmartAutopsyApp(ctk.CTk):
 
         # Populate drive list
         self._refresh_drives()
+
+        # Audit log: also closes investigations that a crash left open
+        self._audit = AuditLog()
+        self._audit_warned: Optional[str] = None
+        interrupted = self._audit.close_interrupted()
+        if interrupted:
+            self._status_var.set(
+                f"The scan of investigation {interrupted[-1]} was interrupted when the "
+                "application stopped unexpectedly. See Audit History."
+            )
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         # Kick off the elapsed-time ticker
         self._tick_timer()
@@ -250,6 +296,15 @@ class SmartAutopsyApp(ctk.CTk):
             text_color=C["fg_secondary"],
             command=self._refresh_drives,
         ).pack(side="right")
+
+        ctk.CTkButton(
+            right, text="Audit History",
+            width=120, height=32, corner_radius=6,
+            font=FONT_SMALL,
+            fg_color=C["bg_input"], hover_color=C["border"],
+            text_color=C["fg_secondary"],
+            command=self._open_audit_history,
+        ).pack(side="right", padx=(0, 8))
 
     def _build_body(self) -> None:
         """Two-column body: left=controls, right=results table."""
@@ -430,6 +485,24 @@ class SmartAutopsyApp(ctk.CTk):
             command=self._open_report_dialog,
         )
         self._btn_report.pack(side="right")
+
+        # Diagnostic summary, filled in when a scan ends
+        health = ctk.CTkFrame(panel, fg_color=C["bg_card"], corner_radius=0, height=42)
+        health.pack(fill="x")
+        health.pack_propagate(False)
+        self._btn_diagnosis = ctk.CTkButton(
+            health, text="View Details",
+            width=110, height=28, corner_radius=6, font=FONT_SMALL,
+            fg_color=C["btn_browse"], hover_color=C["btn_browse_hv"],
+            state="disabled",
+            command=self._open_diagnosis,
+        )
+        self._btn_diagnosis.pack(side="right", padx=14)
+        self._health_label = ctk.CTkLabel(
+            health, text="Scan health: available after a scan",
+            font=FONT_SMALL, text_color=C["fg_secondary"], anchor="w",
+        )
+        self._health_label.pack(side="left", fill="x", expand=True, padx=14)
 
         # ttk.Treeview inside a CTkScrollableFrame wrapper frame
         tree_outer = ctk.CTkFrame(panel, fg_color=C["bg_card"], corner_radius=0)
@@ -660,6 +733,9 @@ class SmartAutopsyApp(ctk.CTk):
 
         # Input validation
         if not target or not os.path.exists(target):
+            if os.path.isabs(target):
+                investigation = self._begin_investigation(target, None)
+                self._refuse_scan(investigation, "The selected source no longer exists.")
             messagebox.showerror(
                 "Invalid Target",
                 f"Target path does not exist:\n{target}\n\n"
@@ -678,20 +754,32 @@ class SmartAutopsyApp(ctk.CTk):
             )
             return
 
+        # Every scan attempt from here on is one investigation in the audit log.
         device_info: Optional[Dict[str, object]] = None
         if is_block_device_path(target):
+            listed = next((d for d in self._drives if d["path"] == target), None)
+            investigation = self._begin_investigation(target, listed or {})
             try:
                 device_info = validate_physical_source(target)
+                self._log_event(
+                    investigation, audit.SAFETY_CHECK, audit.SUCCESS,
+                    "Source device verified: unmounted and not the running system disk.",
+                    check="source_device", path=target, **self._device_details(device_info),
+                )
             except SafetyCheckError as exc:
+                self._refuse_scan(investigation, str(exc), check="source_device", path=target)
                 messagebox.showerror("Unsafe Physical Source", str(exc))
                 return
         else:
+            investigation = self._begin_investigation(target, None)
             try:
                 is_ewf = is_ewf_image(target)
             except OSError as exc:
+                self._refuse_scan(investigation, f"The image could not be read: {exc}")
                 messagebox.showerror("Cannot Read Image", str(exc))
                 return
             if is_ewf:
+                self._refuse_scan(investigation, "EnCase (E01) images are not supported.")
                 messagebox.showerror(
                     "Unsupported Image Format",
                     "This is an EnCase (E01) image. Its contents are compressed, so "
@@ -700,7 +788,9 @@ class SmartAutopsyApp(ctk.CTk):
                 )
                 return
 
+        storage = {"check": "storage_separation", "source": target, "destination": dest}
         if not self._check_dest_safety():
+            self._refuse_scan(investigation, self._dest_warn.cget("text"), **storage)
             messagebox.showerror(
                 "Safety Violation",
                 self._dest_warn.cget("text"),
@@ -710,22 +800,37 @@ class SmartAutopsyApp(ctk.CTk):
         try:
             preflight = assess_source_output(target, dest)
         except (OSError, SafetyCheckError) as exc:
+            self._refuse_scan(investigation, str(exc), **storage)
             messagebox.showerror("Safety Check Failed", str(exc))
             return
+        self._log_event(
+            investigation, audit.SAFETY_CHECK, audit.SUCCESS,
+            "The source and the export folder are on separate storage.", **storage,
+        )
         if device_info is not None:
-            if not self._confirm_physical_device(device_info, preflight.summary):
-                return
-        elif not messagebox.askokcancel("Storage Safety Preflight", preflight.summary):
+            confirmed = self._confirm_physical_device(device_info, preflight.summary)
+        else:
+            confirmed = messagebox.askokcancel("Storage Safety Preflight", preflight.summary)
+        if not confirmed:
+            self._log_event(investigation, audit.SCAN_CANCELLED, audit.CANCELLED,
+                            "The user declined the confirmation, so no scan was started.")
+            self._log_event(investigation, audit.INVESTIGATION_ENDED, audit.CANCELLED,
+                            "Investigation ended without a scan.")
             return
 
         # Check root for block devices
         if device_info is not None and os.geteuid() != 0:
+            self._refuse_scan(investigation, "Reading a physical device needs root privileges.",
+                              check="privileges")
             messagebox.showerror(
                 "Insufficient Privileges",
                 "Reading a raw block device requires root privileges.\n\n"
                 "Restart Smart Autopsy with:\n    sudo python3 main.py",
             )
             return
+
+        # The previous scan's investigation stays open for reports until now.
+        self._end_investigation()
 
         # Prepare UI
         self._is_scanning   = True
@@ -739,7 +844,12 @@ class SmartAutopsyApp(ctk.CTk):
             output_dir=dest,
             file_types=tuple(ext.upper() for ext, _ in signatures),
             started_at=datetime.now().astimezone(),
+            investigation_id=investigation,
         )
+        self._diagnosis     = None
+        self._health_label.configure(
+            text="Scan health: available after the scan", text_color=C["fg_secondary"])
+        self._btn_diagnosis.configure(state="disabled")
         self._btn_report.configure(state="disabled")
         self._progress.set(0)
         self._status_var.set("Initialising scanner…")
@@ -751,6 +861,12 @@ class SmartAutopsyApp(ctk.CTk):
 
         self._carver = FileCarver(signatures=signatures)
 
+        self._log_event(
+            investigation, audit.SCAN_STARTED, audit.SUCCESS, f"Scan of {target} started.",
+            path=target, output_directory=dest,
+            file_types=list(self._scan_record.file_types),
+        )
+
         # Launch background thread
         self._scan_thread = threading.Thread(
             target=self._scan_worker,
@@ -758,6 +874,143 @@ class SmartAutopsyApp(ctk.CTk):
             daemon=True,
         )
         self._scan_thread.start()
+
+    # ──────────────────────────────────────────────────────────────────────
+    # Audit log
+    # ──────────────────────────────────────────────────────────────────────
+
+    def _log_event(
+        self, investigation: Optional[str], event: str, result: str,
+        description: str, **details: object,
+    ) -> None:
+        """Record one audit event.  Safe to call from the scan thread."""
+        if self._audit is not None and investigation:
+            self._audit.record(investigation, event, result, description, **details)
+
+    @staticmethod
+    def _device_details(device: Dict[str, object]) -> Dict[str, object]:
+        return {key: device.get(key) for key in (
+            "size_bytes", "type", "transport", "vendor", "model", "serial",
+            "physical_path", "major_minor", "readonly", "mounted", "is_system",
+        )}
+
+    def _begin_investigation(
+        self, target: str, device: Optional[Dict[str, object]]
+    ) -> Optional[str]:
+        """Open an investigation for a scan attempt.  *device* is None for images."""
+        if self._audit is None:
+            return None
+        investigation = self._audit.begin("Investigation started.")
+        details: Dict[str, object] = {"path": target, "kind": "disk_image"}
+        if device is not None:
+            details = {"path": target, "kind": "physical_device", **self._device_details(device)}
+        else:
+            try:
+                details["size_bytes"] = os.path.getsize(target)
+            except OSError:
+                pass
+        self._log_event(investigation, audit.SOURCE_SELECTED, audit.SUCCESS,
+                        f"Source selected: {target}", **details)
+        return investigation
+
+    def _refuse_scan(
+        self, investigation: Optional[str], reason: str, **details: object
+    ) -> None:
+        """Record that a check failed and the scan was not started."""
+        self._log_event(investigation, audit.SAFETY_CHECK, audit.FAILURE, reason, **details)
+        self._log_event(investigation, audit.INVESTIGATION_ENDED, audit.FAILURE,
+                        "Investigation ended: the scan was refused before it started.")
+
+    def _end_investigation(self) -> None:
+        """Close the investigation of the latest scan, if there is one."""
+        record = self._scan_record
+        if record is not None:
+            _, result, _ = SCAN_OUTCOMES.get(record.status or "", (None, audit.WARNING, None))
+            self._log_event(record.investigation_id, audit.INVESTIGATION_ENDED, result,
+                            "Investigation ended.", scan_status=record.status)
+            self._scan_record = None
+
+    def _on_file_saved(self, item: CarvedFile) -> None:
+        """Called from the scan thread for each recovered file."""
+        investigation = self._scan_record.investigation_id if self._scan_record else None
+        self._log_event(
+            investigation, audit.FILE_RECOVERED,
+            audit.SUCCESS if item.intact else audit.WARNING,
+            f"Recovered {item.name}" + ("" if item.intact else " (damaged or incomplete)"),
+            filename=item.name, file_type=item.file_type, size_bytes=item.size_bytes,
+            disk_offset=item.offset_hex, location=item.export_path,
+        )
+        self._log_event(
+            investigation, audit.HASHES_CALCULATED, audit.SUCCESS,
+            f"MD5 and SHA-256 calculated for {item.name}",
+            filename=item.name, md5=item.md5, sha256=item.sha256,
+        )
+
+    def _log_scan_result(self, record: ScanRecord, diagnosis: Diagnosis) -> None:
+        """Record how a scan ended, what was exported and the diagnosis."""
+        investigation = record.investigation_id
+        if record.unreadable_ranges:
+            self._log_event(
+                investigation, audit.READ_ERRORS, audit.WARNING,
+                f"{len(record.unreadable_ranges)} area(s) of the source could not be read.",
+                region_count=len(record.unreadable_ranges),
+                total_bytes=sum(item.length for item in record.unreadable_ranges),
+                first_regions=[
+                    {"offset": item.offset, "length": item.length, "error": item.error}
+                    for item in record.unreadable_ranges[:10]
+                ],
+            )
+        event, result, description = SCAN_OUTCOMES[record.status]
+        self._log_event(
+            investigation, event, result,
+            f"{description} {record.error}" if record.error else description,
+            bytes_scanned=record.bytes_scanned, source_size=record.source_size,
+            duration_seconds=round(record.duration_seconds, 3),
+            files_recovered=len(record.files),
+        )
+        if record.files or record.write_errors:
+            self._log_event(
+                investigation, audit.FILES_EXPORTED,
+                audit.FAILURE if record.write_errors else audit.SUCCESS,
+                f"{len(record.files)} file(s) exported"
+                + (f"; {len(record.write_errors)} could not be saved."
+                   if record.write_errors else "."),
+                output_directory=record.output_dir, exported=len(record.files),
+                failed=len(record.write_errors), first_errors=list(record.write_errors[:10]),
+            )
+        self._log_event(
+            investigation, audit.DIAGNOSTICS_RUN,
+            audit.SUCCESS if diagnosis.health == HEALTH_GOOD else audit.WARNING,
+            f"Scan health: {diagnosis.health}. {diagnosis.summary}",
+            findings=[f"{item.severity}: {item.title} ({item.certainty})"
+                      for item in diagnosis.findings],
+        )
+
+    def _on_close(self) -> None:
+        """Close the window, first letting a running scan stop cleanly."""
+        if self._is_scanning and not self._closing:
+            self._closing = True
+            self._stop_scan()
+            self._status_var.set(
+                "Stopping the scan before closing… Close again to quit immediately.")
+            return
+        if self._is_scanning and self._scan_record is not None:
+            self._log_event(
+                self._scan_record.investigation_id, audit.SCAN_CANCELLED, audit.CANCELLED,
+                "The application was closed before the scan had stopped.")
+            self._scan_record = replace(self._scan_record, status="cancelled")
+        self._end_investigation()
+        self.destroy()
+
+    def _open_audit_history(self) -> None:
+        if self._audit is not None:
+            AuditHistoryDialog(
+                self, self._audit,
+                self._scan_record.investigation_id if self._scan_record else None)
+
+    def _open_diagnosis(self) -> None:
+        if self._diagnosis is not None:
+            DiagnosticsDialog(self, self._diagnosis)
 
     def _selected_signatures(self) -> list:
         """Return the signature entries for the ticked file types."""
@@ -803,6 +1056,12 @@ class SmartAutopsyApp(ctk.CTk):
         expected_source_is_block_device: Optional[bool] = None,
     ) -> None:
         """Background thread: runs carve_stream and posts results to the UI."""
+        saved: List[CarvedFile] = []   # kept in case of an unexpected error
+
+        def on_file(item: CarvedFile) -> None:
+            saved.append(item)
+            self._on_file_saved(item)
+
         try:
             scanner = DriveScanner(
                 target_path=target,
@@ -816,6 +1075,7 @@ class SmartAutopsyApp(ctk.CTk):
                 scanner=scanner,
                 output_dir=dest,
                 progress_callback=self._on_progress,
+                file_callback=on_file,
             )
 
             if self._carver.last_scan_cancelled:  # type: ignore[union-attr]
@@ -836,12 +1096,12 @@ class SmartAutopsyApp(ctk.CTk):
             )
 
         except SafetyViolationError as exc:
-            self.after(0, self._on_scan_complete, [], str(exc), "failed")
+            self.after(0, self._on_scan_complete, saved, str(exc), "failed")
         except PermissionError:
-            self.after(0, self._on_scan_complete, [],
+            self.after(0, self._on_scan_complete, saved,
                 "Permission denied.  Restart with sudo.", "failed")
         except Exception as exc:  # noqa: BLE001
-            self.after(0, self._on_scan_complete, [], f"Unexpected error: {exc}", "failed")
+            self.after(0, self._on_scan_complete, saved, f"Unexpected error: {exc}", "failed")
 
     def _on_progress(self, bytes_scanned: int, total_bytes: int, carved_count: int) -> None:
         """Called from the scan thread — marshals UI update to main thread."""
@@ -886,6 +1146,7 @@ class SmartAutopsyApp(ctk.CTk):
         self._btn_start.configure(state="normal")
         self._btn_stop.configure(state="disabled")
         if self._scan_record is not None:
+            carver = self._carver
             self._scan_record = replace(
                 self._scan_record,
                 finished_at=datetime.now().astimezone(),
@@ -900,7 +1161,22 @@ class SmartAutopsyApp(ctk.CTk):
                 error=error,
                 unreadable_ranges=tuple(unreadable_ranges),
                 files=tuple(results),
+                write_errors=tuple(carver.write_errors) if carver else (),
+                skipped_small=carver.skipped_small if carver else None,
+                skipped_incomplete=carver.skipped_incomplete if carver else None,
             )
+            self._diagnosis = diagnose(self._scan_record)
+            self._log_scan_result(self._scan_record, self._diagnosis)
+            if self._closing:
+                self._on_close()
+                return
+            self._health_label.configure(
+                text=f"Scan health: {self._diagnosis.health}  |  "
+                     f"{self._diagnosis.count(CRITICAL)} critical, "
+                     f"{self._diagnosis.count(WARNING)} warning(s)",
+                text_color=HEALTH_COLORS[self._diagnosis.health],
+            )
+            self._btn_diagnosis.configure(state="normal")
             self._btn_report.configure(state="normal")
         if scan_status == "completed":
             self._progress.set(1.0)
@@ -958,7 +1234,7 @@ class SmartAutopsyApp(ctk.CTk):
     def _open_report_dialog(self) -> None:
         """Ask for the case details of the latest scan's report."""
         if self._scan_record is not None and not self._is_scanning:
-            ReportDialog(self, self._scan_record)
+            ReportDialog(self, self._scan_record, self._audit)
 
     # ──────────────────────────────────────────────────────────────────────
     # Table helpers
@@ -1000,6 +1276,15 @@ class SmartAutopsyApp(ctk.CTk):
             m, s    = divmod(rem, 60)
             self._elapsed_var.set(f"{h:02d}:{m:02d}:{s:02d}")
         self.after(1000, self._tick_timer)
+        # Checked here because entries are also written by the scan thread.
+        problem = self._audit.last_error if self._audit is not None else None
+        if problem and problem != self._audit_warned:
+            self._audit_warned = problem
+            messagebox.showwarning(
+                "Audit Log Problem",
+                "Some events could not be saved to the audit log, so the audit history "
+                f"will be incomplete.\n\n{self._audit.path}\n{problem}",
+            )
 
     # ──────────────────────────────────────────────────────────────────────
     # Utility
@@ -1022,9 +1307,12 @@ class SmartAutopsyApp(ctk.CTk):
 class ReportDialog(ctk.CTkToplevel):
     """Collects case details and writes the report for one finished scan."""
 
-    def __init__(self, app: SmartAutopsyApp, record: ScanRecord) -> None:
+    def __init__(
+        self, app: SmartAutopsyApp, record: ScanRecord, audit_log: Optional[AuditLog] = None
+    ) -> None:
         super().__init__(app)
         self._record = record
+        self._audit  = audit_log
         self._busy   = False
 
         self.title("Generate Investigation Report")
@@ -1132,10 +1420,25 @@ class ReportDialog(ctk.CTkToplevel):
         ).start()
 
     def _worker(self, case: CaseInfo, formats: List[str], destination: str) -> None:
+        investigation, history = self._record.investigation_id, None
+        if self._audit is not None and investigation:
+            try:
+                history = self._audit.history(investigation)
+            except OSError as exc:
+                log.error("Audit history could not be read: %s", exc)
         try:
-            paths, error = generate_report(self._record, case, formats, destination), None
+            paths, error = generate_report(
+                self._record, case, formats, destination, history), None
         except ReportError as exc:
             paths, error = [], str(exc)
+        if self._audit is not None and investigation:
+            self._audit.record(
+                investigation, audit.REPORT_GENERATED,
+                audit.FAILURE if error else audit.SUCCESS,
+                f"Report not generated: {error}" if error else "Report generated.",
+                formats=formats, files=paths, folder=destination,
+                case_id=case.case_id.strip() or None,
+            )
         self.after(0, self._finished, paths, error)
 
     def _set_busy(self, busy: bool) -> None:
@@ -1152,3 +1455,181 @@ class ReportDialog(ctk.CTkToplevel):
             return
         messagebox.showinfo("Report Generated", "Saved to:\n\n" + "\n".join(paths), parent=self)
         self.destroy()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DiagnosticsDialog
+# ══════════════════════════════════════════════════════════════════════════════
+
+class DiagnosticsDialog(ctk.CTkToplevel):
+    """Shows the diagnostic findings of one scan."""
+
+    _GROUPS = (
+        (CRITICAL, "CRITICAL ISSUES", "fg_danger"),
+        (WARNING,  "WARNINGS",        "fg_warning"),
+        (INFO,     "INFORMATION",     "fg_accent"),
+    )
+
+    def __init__(self, app: SmartAutopsyApp, diagnosis: Diagnosis) -> None:
+        super().__init__(app)
+        self.title("Smart Scan Diagnostics")
+        self.geometry("680x620")
+        self.minsize(520, 400)
+        self.configure(fg_color=C["bg_panel"])
+        self.transient(app)
+
+        ctk.CTkLabel(
+            self, text=f"Scan health: {diagnosis.health}", font=FONT_TITLE,
+            text_color=HEALTH_COLORS[diagnosis.health], anchor="w",
+        ).pack(fill="x", padx=18, pady=(16, 0))
+        ctk.CTkLabel(
+            self, text=diagnosis.summary, font=FONT_LABEL, text_color=C["fg_primary"],
+            anchor="w", justify="left", wraplength=640,
+        ).pack(fill="x", padx=18, pady=(2, 8))
+
+        box = ctk.CTkTextbox(
+            self, font=FONT_LABEL, wrap="word", fg_color=C["bg_card"],
+            text_color=C["fg_primary"],
+        )
+        box.pack(fill="both", expand=True, padx=18, pady=(0, 16))
+        for severity, _, color in self._GROUPS:
+            box.tag_config(severity, foreground=C[color])
+        box.tag_config("muted", foreground=C["fg_secondary"])
+
+        box.insert("end", "RECOMMENDED NEXT STEPS\n", "muted")
+        for number, step in enumerate(diagnosis.next_steps, start=1):
+            box.insert("end", f"{number}. {step}\n")
+        for severity, heading, _ in self._GROUPS:
+            group = [item for item in diagnosis.findings if item.severity == severity]
+            box.insert("end", f"\n{heading} ({len(group)})\n", severity)
+            for item in group:
+                certainty = ("Confirmed by the scan" if item.certainty == CONFIRMED
+                             else "Possible explanation, not confirmed")
+                box.insert("end", f"• {item.title}\n", severity)
+                box.insert("end", f"{certainty}\n", "muted")
+                box.insert("end", f"{item.detail}\n\n")
+        box.configure(state="disabled")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AuditHistoryDialog
+# ══════════════════════════════════════════════════════════════════════════════
+
+class AuditHistoryDialog(ctk.CTkToplevel):
+    """Read-only view of the audit log, one investigation at a time."""
+
+    def __init__(
+        self, app: SmartAutopsyApp, audit_log: AuditLog, selected: Optional[str] = None
+    ) -> None:
+        super().__init__(app)
+        self._audit = audit_log
+        self.title("Investigation Audit History")
+        self.geometry("1080x680")
+        self.minsize(820, 520)
+        self.configure(fg_color=C["bg_panel"])
+        self.transient(app)
+
+        SmartAutopsyApp._section_label(self, "   INVESTIGATIONS (NEWEST FIRST)")
+        self._list = self._table((
+            ("Investigation ID", 230), ("Started", 200), ("Events", 60),
+            ("Failures", 70), ("Source", 420),
+        ), height=6)
+        SmartAutopsyApp._section_label(self, "   EVENTS")
+        self._events = self._table((
+            ("No.", 45), ("Time", 200), ("Event", 170), ("Result", 90), ("Description", 500),
+        ), height=12, expand=True)
+        for result, color in ((audit.FAILURE, "fg_danger"), (audit.WARNING, "fg_warning"),
+                              (audit.CANCELLED, "fg_secondary")):
+            self._events.tag_configure(result, foreground=C[color])
+
+        self._details = ctk.CTkTextbox(
+            self, height=120, font=FONT_MONO, fg_color=C["bg_card"],
+            text_color=C["fg_primary"], state="disabled",
+        )
+        self._details.pack(fill="x", padx=14, pady=8)
+        self._note = ctk.CTkLabel(
+            self, text="", font=FONT_SMALL, text_color=C["fg_secondary"], anchor="w",
+        )
+        self._note.pack(fill="x", padx=14, pady=(0, 10))
+
+        self._entries: Dict[str, dict] = {}
+        self._list.bind("<<TreeviewSelect>>", lambda _: self._show_events())
+        self._events.bind("<<TreeviewSelect>>", lambda _: self._show_details())
+        self._load(selected)
+
+    def _table(self, columns, height: int, expand: bool = False) -> tk.ttk.Treeview:
+        host = tk.Frame(self, bg=C["bg_card"])
+        host.pack(fill="both", expand=expand, padx=14)
+        tree = tk.ttk.Treeview(
+            host, columns=[name for name, _ in columns], show="headings", height=height,
+            style="SA.Treeview", selectmode="browse",
+        )
+        for name, width in columns:
+            tree.heading(name, text=name)
+            tree.column(name, width=width, minwidth=40, anchor="w",
+                        stretch=name == columns[-1][0])
+        bar = tk.ttk.Scrollbar(host, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        return tree
+
+    def _load(self, selected: Optional[str]) -> None:
+        try:
+            investigations, unreadable = self._audit.investigations()
+        except OSError as exc:
+            self._note.configure(text=f"The audit log could not be read: {exc}",
+                                 text_color=C["fg_danger"])
+            return
+        for item in investigations:
+            self._list.insert("", "end", iid=item["investigation_id"], values=(
+                item["investigation_id"], item["started_at"], item["events"],
+                item["results"][audit.FAILURE], item["source"] or "Not recorded",
+            ))
+        note = f"Read-only view of {self._audit.path}"
+        if unreadable:
+            note += f"  |  {unreadable} unreadable line(s) in the file"
+        self._note.configure(text=note if investigations else "No investigations recorded yet.")
+        ids = [item["investigation_id"] for item in investigations]
+        if ids:
+            current = selected if selected in ids else ids[0]
+            self._list.selection_set(current)
+            self._list.see(current)
+
+    def _show_events(self) -> None:
+        selection = self._list.selection()
+        if not selection:
+            return
+        try:
+            history = self._audit.history(selection[0])
+        except OSError as exc:
+            self._note.configure(text=f"The audit log could not be read: {exc}",
+                                 text_color=C["fg_danger"])
+            return
+        self._events.delete(*self._events.get_children())
+        self._entries = {}
+        for entry in history.entries:
+            row = self._events.insert("", "end", tags=(entry["result"],), values=(
+                entry["sequence"], entry["timestamp"],
+                entry["event"].replace("_", " ").capitalize(), entry["result"],
+                " ".join(entry["description"].split()),
+            ))
+            self._entries[row] = entry
+        self._set_details(
+            f"{history.missing_entries} entries of this investigation are missing."
+            if history.missing_entries else "Select an event to see its details.")
+
+    def _show_details(self) -> None:
+        selection = self._events.selection()
+        if selection:
+            entry = self._entries[selection[0]]
+            self._set_details(entry["description"] + "\n\n" + "\n".join(
+                f"{key.replace('_', ' ')}: "
+                + (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+                for key, value in entry["details"].items() if value is not None))
+
+    def _set_details(self, text: str) -> None:
+        self._details.configure(state="normal")
+        self._details.delete("1.0", "end")
+        self._details.insert("1.0", text)
+        self._details.configure(state="disabled")

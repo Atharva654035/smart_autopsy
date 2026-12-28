@@ -18,7 +18,9 @@ from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from xml.sax.saxutils import escape
 
+from .audit import AuditHistory
 from .carver import CarvedFile
+from .diagnostics import CONFIRMED, diagnose
 from .ownership import hand_over, invoking_user, make_export_dir
 from .safety import SafetyCheckError, assess_source_output
 from .scanner import UnreadableRange, physical_device_snapshot, validate_physical_source
@@ -26,8 +28,11 @@ from .scanner import UnreadableRange, physical_device_snapshot, validate_physica
 log = logging.getLogger("smart_autopsy.report")
 
 FORMATS: Tuple[str, ...] = ("pdf", "json")
-SCHEMA_VERSION: str = "1.0"
+SCHEMA_VERSION: str = "1.1"
 UNAVAILABLE: str = "Unavailable"
+LOGO_PATH: str = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "logo.png"
+)
 
 _STATUS_TEXT = {
     "completed": "Completed",
@@ -67,6 +72,10 @@ class ScanRecord:
     error: Optional[str] = None
     unreadable_ranges: Tuple[UnreadableRange, ...] = ()
     files: Tuple[CarvedFile, ...] = ()
+    investigation_id: Optional[str] = None
+    write_errors: Tuple[str, ...] = ()           # files found but not saved
+    skipped_small: Optional[int] = None
+    skipped_incomplete: Optional[int] = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -91,7 +100,7 @@ def _file_entry(item: CarvedFile) -> Dict[str, Any]:
     }
 
 
-def _notices(record: ScanRecord) -> List[str]:
+def _notices(record: ScanRecord, audit: Optional[AuditHistory]) -> List[str]:
     notices = [
         "Hashes were computed when each file was recovered. They were not "
         "recalculated for this report.",
@@ -104,13 +113,31 @@ def _notices(record: ScanRecord) -> List[str]:
     if record.status == "failed":
         notices.append(
             "The scan ended with an error. The bytes-scanned figure is the last "
-            "progress update, and files saved just before the error may be missing "
-            "from this report."
+            "progress update."
         )
+    if audit is None:
+        notices.append("The audit history could not be read for this report.")
+    else:
+        notices.append(
+            "The audit history covers events up to the moment this report was generated. "
+            "The log is append-only within Smart Autopsy but is not tamper-proof."
+        )
+        if audit.missing_entries:
+            notices.append(
+                f"{audit.missing_entries} audit entries of this investigation are missing."
+            )
+        if audit.unreadable_lines:
+            notices.append(
+                f"The audit log file contains {audit.unreadable_lines} unreadable line(s), "
+                "which may belong to this or another investigation."
+            )
     return notices
 
 
-def build_report(record: ScanRecord, case: CaseInfo, generated_at: datetime) -> Dict[str, Any]:
+def build_report(
+    record: ScanRecord, case: CaseInfo, generated_at: datetime,
+    audit: Optional[AuditHistory] = None,
+) -> Dict[str, Any]:
     """Return the report as JSON-compatible data."""
     device = record.device
     by_status = Counter(item.condition for item in record.files)
@@ -121,6 +148,10 @@ def build_report(record: ScanRecord, case: CaseInfo, generated_at: datetime) -> 
             "tool": "Smart Autopsy",
             "generated_at": _time(generated_at),
             "null_means": "unavailable",
+        },
+        "investigation": {
+            "investigation_id": record.investigation_id,
+            "started_at": audit.entries[0]["timestamp"] if audit and audit.entries else None,
         },
         "case": {
             "case_id": case.case_id.strip() or None,
@@ -160,9 +191,19 @@ def build_report(record: ScanRecord, case: CaseInfo, generated_at: datetime) -> 
                 "OK": by_status["OK"], "Suspect": by_status["Suspect"],
             },
             "by_file_type": dict(sorted(by_type.items())),
+            "total_recovered_bytes": sum(item.size_bytes for item in record.files),
+            "files_not_saved": len(record.write_errors),
+            "small_fragments_skipped": record.skipped_small,
+            "incomplete_files_skipped": record.skipped_incomplete,
         },
+        "diagnostics": diagnose(record).to_dict(),
         "recovered_files": [_file_entry(item) for item in record.files],
-        "notices": _notices(record),
+        "audit_history": None if audit is None else {
+            "missing_entries": audit.missing_entries,
+            "unreadable_log_lines": audit.unreadable_lines,
+            "entries": list(audit.entries),
+        },
+        "notices": _notices(record, audit),
     }
 
 
@@ -198,6 +239,21 @@ def _register_fonts() -> Tuple[str, str]:
     raise ReportError("No usable font was found for the PDF report.")
 
 
+def _load_logo(max_pixels: int) -> Optional[Any]:
+    """Return the project logo scaled to fit *max_pixels*, or None."""
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+
+    try:
+        with Image.open(LOGO_PATH) as original:
+            logo = original.convert("RGBA")
+    except (OSError, ValueError) as exc:
+        log.warning("Report logo unavailable (%s): %s", LOGO_PATH, exc)
+        return None
+    logo.thumbnail((max_pixels, max_pixels), Image.LANCZOS)   # keeps the aspect ratio
+    return ImageReader(logo)
+
+
 def render_pdf(report: Dict[str, Any]) -> bytes:
     """Lay out *report* (from ``build_report``) as a PDF."""
     try:
@@ -205,8 +261,10 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
         from reportlab.lib.pagesizes import A4, landscape
         from reportlab.lib.styles import ParagraphStyle
         from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfgen.canvas import Canvas
         from reportlab.platypus import (
-            LongTable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+            CondPageBreak, Flowable, LongTable, Paragraph, SimpleDocTemplate, Spacer,
+            Table, TableStyle,
         )
     except ImportError as exc:
         raise ReportError(
@@ -254,14 +312,25 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
 
     page = landscape(A4)
     margin = 36
+    header_space = 58
     width = page[0] - 2 * margin
+    navy = colors.HexColor("#1F4E79")
+    # See-through shading, so that the watermark shows behind tables too.
+    shade = colors.Color(0.12, 0.31, 0.47, alpha=0.08)
+    stripe = colors.Color(0.12, 0.31, 0.47, alpha=0.04)
 
     def fields(rows: Iterable[Tuple[str, str]]) -> Table:
         """Two-column table; the values are already escaped."""
         data = [[Paragraph(name, label), Paragraph(value, body)] for name, value in rows]
         return Table(data, colWidths=[150, width - 150], splitInRow=1, style=TableStyle(
-            grid + [("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#EEF2F6"))]
+            grid + [("BACKGROUND", (0, 0), (0, -1), shade)]
         ))
+
+    def short(value: Any) -> Any:
+        """Cell for a short, plain value.  Much faster to lay out than a paragraph."""
+        value = str(value)
+        return value if re.fullmatch(r"[A-Za-z0-9 :.+-]{1,30}", value) else Paragraph(
+            text(value), cell)
 
     def listing(headings: List[str], rows: List[list], widths: List[float]) -> LongTable:
         """Table that repeats its header and may span pages, even within a row."""
@@ -269,20 +338,52 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
             [[Paragraph(name, head) for name in headings]] + rows,
             colWidths=widths, repeatRows=1, splitInRow=1,
             style=TableStyle(grid + [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F4E79")),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F7FA")]),
+                ("BACKGROUND", (0, 0), (-1, 0), navy),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [None, stripe]),
+                ("FONT", (0, 1), (-1, -1), regular, 7, 9),
             ]),
         )
+
+    # Placed before a listing, so that its first short row is not cut in two.
+    room = CondPageBreak(110)
 
     case, source, scan = report["case"], report["source"], report["scan"]
     summary, files = report["summary"], report["recovered_files"]
     generated = text(report["report"]["generated_at"])
+    investigation, diagnosis = report["investigation"], report["diagnostics"]
+    audit = report["audit_history"]
 
-    story: list = [
+    small_logo, big_logo = _load_logo(260), _load_logo(700)
+
+    def draw_logo(canvas, image, x: float, y: float, height: float) -> float:
+        """Draw *image* with its lower left corner at x, y; return its width."""
+        pixels = image.getSize()
+        drawn = height * pixels[0] / pixels[1]
+        canvas.drawImage(image, x, y, drawn, height, mask="auto")
+        return drawn
+
+    class Logo(Flowable):
+        def wrap(self, *_):
+            return 72, 72
+
+        def draw(self):
+            draw_logo(self.canv, small_logo, 0, 0, 72)
+
+    heading = [
         Paragraph("Forensic Investigation Report", title),
         Paragraph(f"Generated by Smart Autopsy on {generated}", body),
-        Paragraph("Case", section),
-        fields([("Case ID", text(case["case_id"])),
+        Paragraph(f"Investigation ID: {text(investigation['investigation_id'])}", body),
+    ]
+    story: list = [Table(
+        [[Logo() if small_logo else "", heading]],
+        colWidths=[84 if small_logo else 0.1, None],
+        style=TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                          ("LEFTPADDING", (0, 0), (-1, -1), 0)]),
+    )] + [
+        Paragraph("Investigation", section),
+        fields([("Investigation ID", text(investigation["investigation_id"])),
+                ("Investigation started", text(investigation["started_at"])),
+                ("Case ID", text(case["case_id"])),
                 ("Investigator", text(case["investigator"]))]),
         Paragraph("Investigation notes", section),
     ]
@@ -325,7 +426,7 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
         ("Unreadable regions", f"{len(scan['unreadable_regions']):,} reported"),
     ])]
     if scan["unreadable_regions"]:
-        story += [Paragraph("Unreadable regions", section), listing(
+        story += [room, Paragraph("Unreadable regions", section), listing(
             ["Offset", "Length", "Error"],
             [[Paragraph(f"0x{item['offset']:08X}", cell), Paragraph(size(item["length"]), cell),
               Paragraph(text(item["error"]), cell)] for item in scan["unreadable_regions"]],
@@ -339,7 +440,31 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
         ("Status OK", f"{summary['by_recovery_status']['OK']:,}"),
         ("Status Suspect", f"{summary['by_recovery_status']['Suspect']:,}"),
         ("By file type", by_type or "None"),
-    ]), Paragraph("Recovered evidence", section)]
+        ("Total recovered size", size(summary["total_recovered_bytes"])),
+        ("Files found but not saved", f"{summary['files_not_saved']:,}"),
+        ("Small fragments skipped", text(summary["small_fragments_skipped"])),
+        ("Incomplete files skipped", text(summary["incomplete_files_skipped"])),
+    ])]
+
+    counts = diagnosis["counts"]
+    story += [Paragraph("Smart scan diagnostics", section), fields([
+        ("Scan health", text(diagnosis["health"])),
+        ("Summary", text(diagnosis["summary"])),
+        ("Findings", f"{counts['critical']} critical, {counts['warning']} warning, "
+                     f"{counts['info']} information"),
+        ("Recommended next steps", "<br/>".join(
+            f"{number}. {text(step)}"
+            for number, step in enumerate(diagnosis["recommended_next_steps"], start=1))),
+    ]), Spacer(1, 8), room, listing(
+        ["Severity", "Certainty", "Finding", "Details"],
+        [[Paragraph(value, cell) for value in (
+            text(item["severity"].capitalize()),
+            "Confirmed" if item["certainty"] == CONFIRMED else "Possible explanation",
+            text(item["title"]),
+            "<br/>".join(text(line) for line in item["detail"].splitlines()),
+        )] for item in diagnosis["findings"]],
+        [60, 90, 200, width - 350],
+    ), room, Paragraph("Recovered evidence", section)]
     if files:
         def digest(value: Optional[str]) -> str:
             return f'<font name="Courier" size="6.5">{text(value)}</font>'
@@ -347,17 +472,47 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
         story.append(listing(
             ["No.", "Filename", "Type", "Size", "Disk offset", "Status",
              "MD5 / SHA-256", "Recovered file location"],
-            [[Paragraph(value, cell) for value in (
-                str(number), text(item["filename"]), text(item["file_type"]),
-                size(item["size_bytes"]), text(item["disk_offset_hex"]),
-                text(item["recovery_status"]),
-                f"MD5<br/>{digest(item['md5'])}<br/>SHA-256<br/>{digest(item['sha256'])}",
-                text(item["location"]),
-            )] for number, item in enumerate(files, start=1)],
+            [[
+                short(number), Paragraph(text(item["filename"]), cell),
+                Paragraph(text(item["file_type"]), cell),
+                Paragraph(size(item["size_bytes"]), cell),
+                Paragraph(text(item["disk_offset_hex"]), cell),
+                short(item["recovery_status"]),
+                Paragraph(f"MD5<br/>{digest(item['md5'])}<br/>"
+                          f"SHA-256<br/>{digest(item['sha256'])}", cell),
+                Paragraph(text(item["location"]), cell),
+            ] for number, item in enumerate(files, start=1)],
             [32, 112, 36, 66, 72, 44, 262, width - 624],
         ))
     else:
         story.append(Paragraph("No files were recovered.", body))
+
+    def describe(details: Dict[str, Any]) -> str:
+        parts = []
+        for key, value in details.items():
+            if value is None or value == "" or value == []:
+                continue
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False)
+            parts.append(f"{text(key.replace('_', ' '))}: {text(value)}")
+        return "; ".join(parts)
+
+    story += [room, Paragraph("Investigation audit history", section)]
+    if audit is None:
+        story.append(Paragraph(UNAVAILABLE, body))
+    elif not audit["entries"]:
+        story.append(Paragraph("No audit events were recorded.", body))
+    else:
+        story.append(listing(
+            ["No.", "Time", "Event", "Result", "Description", "Details"],
+            [[
+                short(item["sequence"]), short(item["timestamp"]),
+                short(item["event"].replace("_", " ").capitalize()), short(item["result"]),
+                Paragraph(text(" ".join(item["description"].split())), cell),
+                Paragraph(describe(item["details"]), cell),
+            ] for item in audit["entries"]],
+            [32, 124, 96, 56, 200, width - 508],
+        ))
 
     story.append(Paragraph("Notes on this report", section))
     notices = list(report["notices"])
@@ -368,25 +523,76 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
         )
     story += [Paragraph(f"• {text(item)}", body) for item in notices]
 
-    footer = f"Smart Autopsy  |  Case ID: {case['case_id'] or UNAVAILABLE}"
-    footer = "".join(c if ord(c) in glyphs and c.isprintable() else "?" for c in footer)
-    if len(footer) > 110:
-        footer = footer[:109] + "…"
+    def one_line(value: str, limit: int) -> str:
+        value = "".join(c if ord(c) in glyphs and c.isprintable() else "?" for c in value)
+        return value if len(value) <= limit else value[:limit - 1] + "…"
 
-    def draw_footer(canvas, doc) -> None:
+    footer = one_line(f"Smart Autopsy  |  Case ID: {case['case_id'] or UNAVAILABLE}", 110)
+    identity = one_line(
+        f"Investigation: {investigation['investigation_id'] or UNAVAILABLE}", 80)
+
+    def decorate(canvas, doc) -> None:
+        """Watermark, header and footer.  Drawn first, so it is behind the text."""
         canvas.saveState()
-        canvas.setFont(regular, 7)
-        canvas.drawString(margin, 20, footer)
-        canvas.drawRightString(page[0] - margin, 20, f"Page {doc.page}")
+        canvas.setFillAlpha(0.06)
+        if big_logo is not None:
+            drawn = 340
+            aspect = big_logo.getSize()[0] / big_logo.getSize()[1]
+            draw_logo(canvas, big_logo, (page[0] - drawn * aspect) / 2,
+                      (page[1] - drawn) / 2, drawn)
+        else:
+            canvas.setFont(bold, 80)
+            canvas.translate(page[0] / 2, page[1] / 2)
+            canvas.rotate(30)
+            canvas.drawCentredString(0, -25, "SMART AUTOPSY")
         canvas.restoreState()
+
+        canvas.saveState()
+        top = page[1] - 42
+        x = margin
+        if small_logo is not None and doc.page > 1:   # page 1 has the large logo
+            x += draw_logo(canvas, small_logo, margin, top + 4, 26) + 8
+        canvas.setFillColor(navy)
+        canvas.setFont(bold, 9)
+        canvas.drawString(x, top + 13, "SMART AUTOPSY  |  Forensic Investigation Report")
+        canvas.setFont(regular, 7)
+        canvas.drawRightString(page[0] - margin, top + 13, identity)
+        canvas.setStrokeColor(navy)
+        canvas.setLineWidth(0.8)
+        canvas.line(margin, top, page[0] - margin, top)
+        canvas.setLineWidth(0.4)
+        canvas.line(margin, 32, page[0] - margin, 32)
+        canvas.drawString(margin, 20, footer)
+        canvas.restoreState()
+
+    class NumberedCanvas(Canvas):
+        """Adds "Page X of Y" once the number of pages is known."""
+
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self._pages: List[dict] = []
+
+        def showPage(self) -> None:
+            self._pages.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self) -> None:
+            for number, state in enumerate(self._pages, start=1):
+                self.__dict__.update(state)
+                self.setFont(regular, 7)
+                self.setFillColor(navy)
+                self.drawRightString(
+                    page[0] - margin, 20, f"Page {number} of {len(self._pages)}")
+                super().showPage()
+            super().save()
 
     output = io.BytesIO()
     SimpleDocTemplate(
         output, pagesize=page, leftMargin=margin, rightMargin=margin,
-        topMargin=margin, bottomMargin=margin,
+        topMargin=header_space, bottomMargin=40,
         title="Forensic Investigation Report", creator="Smart Autopsy",
         author=case["investigator"] or "",
-    ).build(story, onFirstPage=draw_footer, onLaterPages=draw_footer)
+    ).build(story, onFirstPage=decorate, onLaterPages=decorate, canvasmaker=NumberedCanvas)
     return output.getvalue()
 
 
@@ -440,7 +646,8 @@ def _write_new_files(destination: str, stem: str, contents: Dict[str, bytes]) ->
 
 
 def generate_report(
-    record: ScanRecord, case: CaseInfo, formats: Iterable[str], destination: str
+    record: ScanRecord, case: CaseInfo, formats: Iterable[str], destination: str,
+    audit: Optional[AuditHistory] = None,
 ) -> List[str]:
     """Write the requested formats into *destination* and return their paths.
 
@@ -460,7 +667,7 @@ def generate_report(
     )))
     try:
         _check_destination(record, destination)
-        report = build_report(record, case, generated_at)
+        report = build_report(record, case, generated_at, audit)
         renderers = {"pdf": render_pdf, "json": render_json}
         contents = {name: renderers[name](report) for name in wanted}
 

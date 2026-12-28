@@ -57,6 +57,8 @@ smart_autopsy/
 │   ├── safety.py               # Source/destination separation checks
 │   ├── scanner.py              # Module 1: Physical drive discovery & raw sector streaming
 │   ├── report.py               # PDF and JSON investigation reports
+│   ├── audit.py                # Append-only investigation audit log
+│   ├── diagnostics.py          # Explains problems found in a finished scan
 │   ├── ownership.py            # Gives recovered files to the sudo user
 │   ├── parsers.py              # Module 2a: Finds where each file ends
 │   └── carver.py               # Module 2: File carving engine, signature matching & hashing

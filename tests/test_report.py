@@ -17,6 +17,7 @@ from unittest import mock
 from reportlab import platypus
 
 from core import report
+from core.audit import AuditHistory
 from core.carver import CarvedFile
 from core.report import CaseInfo, ReportError, ScanRecord, build_report, generate_report
 from core.safety import SafetyCheckError
@@ -54,7 +55,15 @@ def _record(files=(), **changes) -> ScanRecord:
     return ScanRecord(**values)
 
 
-def _pdf_text(record: ScanRecord, case: CaseInfo = CaseInfo()):
+def _audit(count: int, **changes) -> AuditHistory:
+    return AuditHistory(tuple({
+        "timestamp": f"2026-01-02T03:04:05.{n:03d}+05:30", "investigation_id": "INV-1",
+        "sequence": n, "event": "FILE_RECOVERED", "result": "SUCCESS",
+        "description": f"Audit event {n}", "details": {"filename": f"audited_{n}.jpg"},
+    } for n in range(1, count + 1)), **changes)
+
+
+def _pdf_text(record: ScanRecord, case: CaseInfo = CaseInfo(), audit=None):
     """Return (pdf bytes, everything that was laid out as text)."""
     texts = []
     original = platypus.Paragraph
@@ -64,7 +73,7 @@ def _pdf_text(record: ScanRecord, case: CaseInfo = CaseInfo()):
         return original(text, *args, **kwargs)
 
     with mock.patch.object(platypus, "Paragraph", recording):
-        data = report.render_pdf(build_report(record, case, START))
+        data = report.render_pdf(build_report(record, case, START, audit))
     return data, "\n".join(texts)
 
 
@@ -93,6 +102,8 @@ class TestContent(unittest.TestCase):
             "total_recovered_files": 3,
             "by_recovery_status": {"OK": 2, "Suspect": 1},
             "by_file_type": {"JPG": 2, "PDF": 1},
+            "total_recovered_bytes": 15006, "files_not_saved": 0,
+            "small_fragments_skipped": None, "incomplete_files_skipped": None,
         })
         self.assertEqual(data["recovered_files"][1], {
             "filename": files[1].name, "file_type": "JPG", "size_bytes": 5002,
@@ -158,6 +169,78 @@ class TestContent(unittest.TestCase):
     def test_no_legal_claims(self):
         notices = " ".join(build_report(_record(), CaseInfo(), START)["notices"])
         self.assertIn("makes no claim of legal admissibility", notices)
+
+
+class TestInvestigationSections(unittest.TestCase):
+    def test_pdf_and_json_agree_on_audit_and_diagnostics(self):
+        record = _record([_file(1)], investigation_id="INV-1", status="cancelled",
+                         bytes_scanned=400_000)
+        audit = _audit(3, missing_entries=2)
+        data = json.loads(report.render_json(build_report(record, CaseInfo(), START, audit)))
+        self.assertEqual(data["investigation"], {
+            "investigation_id": "INV-1", "started_at": "2026-01-02T03:04:05.001+05:30"})
+        self.assertEqual(data["audit_history"]["entries"], list(audit.entries))
+        self.assertEqual(data["diagnostics"]["health"], "Needs attention")
+
+        _, text = _pdf_text(record, audit=audit)
+        for expected in ("INV-1", "Audit event 3", "audited_2.jpg", "Needs attention",
+                         "2 audit entries of this investigation are missing", "not tamper-proof",
+                         *(item["title"] for item in data["diagnostics"]["findings"]),
+                         *data["diagnostics"]["recommended_next_steps"]):
+            self.assertIn(expected, text)
+
+    def test_unreadable_audit_history_is_unavailable(self):
+        data = build_report(_record(), CaseInfo(), START)
+        self.assertIsNone(data["audit_history"])
+        self.assertIn("The audit history could not be read for this report.", data["notices"])
+
+
+class TestBranding(unittest.TestCase):
+    def _draws(self, files):
+        """Return (pages, [(page, width, height, opacity)] of every image drawn)."""
+        from reportlab.pdfgen.canvas import Canvas
+
+        draws, original = [], Canvas.drawImage
+
+        def recording(canvas, image, x, y, width, height, **options):
+            draws.append((canvas.getPageNumber(), width, height,
+                          canvas._extgstate.getValue("ca") or 1))
+            return original(canvas, image, x, y, width, height, **options)
+
+        with mock.patch.object(Canvas, "drawImage", recording):
+            pdf, text = _pdf_text(_record(files), audit=_audit(60))
+        return pdf, text, draws
+
+    def test_logo_and_watermark_on_every_page(self):
+        from PIL import Image
+
+        pdf, _, draws = self._draws([_file(n) for n in range(1, 41)])
+        pages = _page_count(pdf)
+        self.assertGreater(pages, 3)
+        with Image.open(report.LOGO_PATH) as logo:
+            aspect = logo.width / logo.height
+        for page in range(1, pages + 1):
+            here = [item for item in draws if item[0] == page]
+            self.assertEqual(sorted(item[3] < 0.1 for item in here), [False, True], page)
+        for _, width, height, _ in draws:
+            self.assertAlmostEqual(width / height, aspect, places=2)
+        # Stored once per size, not once per page.
+        self.assertLessEqual(len(re.findall(rb"/Subtype\s*/Image", pdf)), 4)
+
+    def test_every_page_is_numbered(self):
+        from reportlab.pdfgen.canvas import Canvas
+
+        with mock.patch.object(Canvas, "drawRightString", autospec=True) as draw:
+            pdf = _pdf_text(_record([_file(n) for n in range(1, 41)]))[0]
+        labels = [c.args[3] for c in draw.call_args_list if c.args[3].startswith("Page ")]
+        pages = _page_count(pdf)
+        self.assertEqual(labels, [f"Page {n} of {pages}" for n in range(1, pages + 1)])
+
+    def test_missing_logo_falls_back_to_the_name(self):
+        with mock.patch.object(report, "LOGO_PATH", "/missing/logo.png"):
+            pdf, _, draws = self._draws([])
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        self.assertEqual(draws, [])
 
 
 class TestExport(unittest.TestCase):
@@ -265,9 +348,10 @@ class TestGui(unittest.TestCase):
 
         app = SmartAutopsyApp.__new__(SmartAutopsyApp)
         for name in ("_btn_start", "_btn_stop", "_btn_report", "_progress", "_status_var",
-                     "_table_count_label", "_add_table_row"):
+                     "_table_count_label", "_add_table_row", "_health_label", "_btn_diagnosis"):
             setattr(app, name, mock.Mock())
         app._session_start = time.monotonic() - 5
+        app._carver = None
         app._bytes_scanned, app._total_bytes = scanned, total
         app._scan_record = ScanRecord(source_path="/evidence/image.dd", started_at=START)
         with mock.patch("gui.dashboard.messagebox"):
