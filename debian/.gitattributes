@@ -1,0 +1,5 @@
+# Linux build tools reject Windows line endings.
+* text=auto eol=lf
+*.png binary
+# Keep the bundled libraries byte for byte.
+vendor/** -text

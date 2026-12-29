@@ -1,0 +1,32 @@
+.TH SMARTAUTOPSY 1 "December 2026" "Smart Autopsy" "User Commands"
+.SH NAME
+smartautopsy \- graphical file carving and recovery tool for digital forensics
+.SH SYNOPSIS
+.B smartautopsy
+.SH DESCRIPTION
+.B smartautopsy
+opens a window for recovering deleted files from raw disk images
+(.dd, .img, .raw), and for writing PDF or JSON reports.
+It takes no options.
+.PP
+The image and the export folder must be on different physical drives.
+.SH PRIVILEGES
+The program runs as the user who starts it.
+Disk images need no special privileges.
+Reading a physical device needs root, which this package does not set up.
+.SH FILES
+.TP
+.I ~/smart_autopsy_exports
+Default folder for recovered files.
+.TP
+.I ~/.local/share/smart_autopsy/audit_log.jsonl
+Audit log of every investigation.
+.TP
+.I ~/.local/state/smart_autopsy/smart_autopsy.log
+Runtime log.
+.PP
+Removing or purging the package does not delete any of these.
+.SH SEE ALSO
+.BR lsblk (8),
+.BR ddrescue (1),
+.BR ewfexport (1)

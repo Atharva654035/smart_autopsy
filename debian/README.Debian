@@ -1,0 +1,29 @@
+Smart Autopsy for Kali Linux
+============================
+
+Physical devices
+----------------
+
+The menu entry and the "smartautopsy" command run as the current user. Disk
+images work this way. Reading a physical device, such as a USB stick, needs
+root, and this package does not provide a way to get it. Until it does, make an
+image of the device with another tool and scan the image.
+
+Separate storage
+----------------
+
+The source and the export folder must be on different physical drives. If the
+image is on the same drive as your home folder, the default export folder is
+refused. Choose a folder on another drive.
+
+Your data
+---------
+
+The package never touches these files, including on upgrade, remove and purge:
+
+  ~/smart_autopsy_exports                           recovered files (default)
+  ~/.local/share/smart_autopsy/audit_log.jsonl      audit log
+  ~/.local/state/smart_autopsy/smart_autopsy.log    runtime log
+
+Reports are saved in the folder you choose. Delete files yourself if you no
+longer need them. The interface library also copies its fonts to ~/.fonts.

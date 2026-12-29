@@ -1,0 +1,47 @@
+Source: smartautopsy
+Section: admin
+Maintainer: Atharva Nikam <atharvanikam8055@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-python3,
+ python3 (>= 3.9),
+ python3-packaging <!nocheck>,
+ python3-pil (>= 10.0.0) <!nocheck>,
+ python3-pil.imagetk (>= 10.0.0) <!nocheck>,
+ python3-reportlab (>= 4.0.0) <!nocheck>,
+ python3-tk <!nocheck>,
+Standards-Version: 4.7.4
+Homepage: https://github.com/Atharva654035/smart_autopsy
+Vcs-Browser: https://github.com/Atharva654035/smart_autopsy
+Vcs-Git: https://github.com/Atharva654035/smart_autopsy.git
+
+Package: smartautopsy
+Architecture: all
+Depends:
+ python3 (>= 3.9),
+ python3-packaging,
+ python3-pil (>= 10.0.0),
+ python3-pil.imagetk (>= 10.0.0),
+ python3-reportlab (>= 4.0.0),
+ python3-tk,
+ util-linux (>= 2.37),
+ ${misc:Depends},
+ ${python3:Depends},
+Recommends:
+ fonts-dejavu-core,
+ fonts-jetbrains-mono,
+Suggests:
+ ewf-tools,
+ gddrescue,
+Description: graphical file carving and recovery tool for digital forensics
+ Smart Autopsy recovers deleted files from raw disk images by searching for
+ the structure of known file types, without relying on a file system. It
+ supports JPEG, PNG, GIF, PDF, ZIP, DOCX and MP3.
+ .
+ Sources are opened read-only, and recovered files are only written to storage
+ that is separate from the source. Every recovered file is hashed with MD5 and
+ SHA-256. Investigations are recorded in an audit log and can be exported as
+ PDF or JSON reports.
+ .
+ The application runs as a normal user, which is enough for disk images.
+ Scanning a physical device needs root, which this package does not set up.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Smart Autopsy
+GenericName=File Recovery
+Comment=Recover deleted files from disk images
+Exec=smartautopsy
+Icon=smartautopsy
+Terminal=false
+Categories=System;Security;
+Keywords=forensics;recovery;carving;evidence;

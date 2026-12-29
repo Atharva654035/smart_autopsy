@@ -1,0 +1,9 @@
+main.py                          usr/share/smartautopsy
+core/*.py                        usr/share/smartautopsy/core
+gui/*.py                         usr/share/smartautopsy/gui
+assets/logo.png                  usr/share/smartautopsy/assets
+debian/vendor/customtkinter      usr/share/smartautopsy/vendor
+debian/vendor/darkdetect         usr/share/smartautopsy/vendor
+debian/bin/smartautopsy          usr/bin
+debian/smartautopsy.desktop      usr/share/applications
+debian/icons/hicolor             usr/share/icons

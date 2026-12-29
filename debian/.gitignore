@@ -1,0 +1,7 @@
+/.debhelper/
+/files
+/smartautopsy/
+/*.substvars
+/*.debhelper
+/*.debhelper.log
+/debhelper-build-stamp

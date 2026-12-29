@@ -1,0 +1,22 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/pkg-info.mk
+
+# core/version.py is the only place where the application version is defined.
+APP_VERSION := $(shell sed -n 's/^__version__ = "\(.*\)"$$/\1/p' core/version.py)
+TEST_HOME := $(CURDIR)/debian/.debhelper/test-home
+
+%:
+	dh $@ --buildsystem=none
+
+override_dh_auto_configure:
+	@test "$(APP_VERSION)" = "$(DEB_VERSION_UPSTREAM)" || { \
+		echo "Version mismatch: core/version.py has '$(APP_VERSION)'," \
+			"debian/changelog has '$(DEB_VERSION_UPSTREAM)'." >&2; exit 1; }
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	mkdir -p $(TEST_HOME)
+	HOME=$(TEST_HOME) PYTHONPATH=$(CURDIR)/debian/vendor \
+		python3 -B -m unittest discover -s tests
+endif

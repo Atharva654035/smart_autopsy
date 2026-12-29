@@ -1,0 +1,12 @@
+#!/usr/bin/python3 -I
+"""Start the installed copy of Smart Autopsy as the current user."""
+
+import runpy
+import sys
+
+APP_DIR = "/usr/share/smartautopsy"
+
+# Never write compiled files into the installation folder, even as root.
+sys.dont_write_bytecode = True
+sys.path[:0] = [APP_DIR, APP_DIR + "/vendor"]
+runpy.run_path(APP_DIR + "/main.py", run_name="__main__")
