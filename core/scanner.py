@@ -125,11 +125,7 @@ _PERMISSION_HINT: str = (
     "║  PERMISSION DENIED — root privileges are required               ║\n"
     "║                                                                  ║\n"
     "║  Raw block-device access on Linux demands elevated privileges.   ║\n"
-    "║  Please restart Smart Autopsy with:                              ║\n"
-    "║                                                                  ║\n"
-    "║      sudo python3 core/scanner.py                                ║\n"
-    "║  — or, for the full application —                                ║\n"
-    "║      sudo python3 -m smart_autopsy                               ║\n"
+    "║  Please restart Smart Autopsy as administrator (root).           ║\n"
     "╚══════════════════════════════════════════════════════════════════╝\n"
 )
 

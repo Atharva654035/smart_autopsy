@@ -136,7 +136,7 @@ The system is structured as an extensible pipeline:
 ### 3.7 Application Entry Point (`main.py`)
 - Python version verification (requires Python >= 3.9).
 - Platform constraint enforcement (Linux forensic workstation environment).
-- Dual logging configuration (console stdout + log file `smart_autopsy.log`).
+- Dual logging configuration (console stdout + `~/.local/state/smart_autopsy/smart_autopsy.log`, in the real user's home under `sudo`). If the file cannot be written, the application continues with the console log only.
 - Window geometry auto-centering on screen.
 
 ---
@@ -146,8 +146,8 @@ The system is structured as an extensible pipeline:
 ```
 smart_autopsy/
 ├── main.py                     # Primary entry point & initialization
-├── requirements.txt            # Python dependencies (customtkinter, numpy, etc.)
-├── smart_autopsy.log           # Application runtime logs
+├── requirements.txt            # Python dependencies (customtkinter, pillow, reportlab)
+├── LICENSE                     # GNU General Public License, version 3
 ├── core/
 │   ├── __init__.py             # Exports DriveScanner, FileCarver, CarvedFile
 │   ├── safety.py               # Source/destination separation checks
@@ -155,6 +155,8 @@ smart_autopsy/
 │   ├── audit.py                # Append-only investigation audit log
 │   ├── diagnostics.py          # Explains problems found in a finished scan
 │   ├── ownership.py            # Gives recovered files to the sudo user
+│   ├── applog.py               # Runtime log file in the user's home
+│   ├── version.py              # The application version
 │   ├── parsers.py              # Module 2a: Finds where each file ends
 │   ├── scanner.py              # Module 1: Device discovery & raw byte streaming
 │   └── carver.py               # Module 2: File carving engine & hashing
@@ -169,9 +171,9 @@ smart_autopsy/
 ## 5. Setup & Operational Guide (Kali Linux / Ubuntu)
 
 ### 5.1 System Prerequisites
-Install required Linux forensic utility packages:
+Install the required system packages:
 ```bash
-sudo apt update && sudo apt install -y util-linux e2fsprogs lshw parted python3-venv python3-tk
+sudo apt update && sudo apt install -y util-linux python3-venv python3-tk
 ```
 
 ### 5.2 Python Virtual Environment Setup

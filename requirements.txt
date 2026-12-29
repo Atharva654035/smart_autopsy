@@ -4,8 +4,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 customtkinter>=5.2.0
-recoverpy>=2.0.0
-numpy>=1.26.0
 pillow>=10.0.0
 reportlab>=4.0.0
 
@@ -13,11 +11,9 @@ reportlab>=4.0.0
 # System-Level Dependencies (Debian/Ubuntu/Kali — install via apt FIRST)
 # sudo apt update && sudo apt install -y \
 #     util-linux \
-#     e2fsprogs \
-#     lshw \
-#     parted
+#     python3-venv \
+#     python3-tk
 #
 # Python runtime requirement: Python >= 3.9
-# Architecture requirement  : x86_64 (64-bit)
 # Privilege requirement     : sudo / root for raw block-device I/O
 # ─────────────────────────────────────────────────────────────────────────────

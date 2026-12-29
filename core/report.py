@@ -268,8 +268,7 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
         )
     except ImportError as exc:
         raise ReportError(
-            "PDF reports need the 'reportlab' package. Install it with:\n"
-            "    pip install -r requirements.txt\n"
+            "PDF reports need the Python package 'reportlab', which is not installed.\n"
             "JSON reports work without it."
         ) from exc
 

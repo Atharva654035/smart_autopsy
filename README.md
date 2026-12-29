@@ -9,7 +9,7 @@ An advanced, modular digital forensics desktop application for forensic investig
 ## 📖 Complete Documentation & Progress
 A comprehensive project document covering full architecture, module breakdowns, technical implementation details, operational instructions, and troubleshooting is available in:
 
-👉 **[PROJECT_DOCUMENTATION.md](file:///d:/Desktop/SmartAutopsy/PROJECT_DOCUMENTATION.md)**
+👉 **[PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md)**
 
 ---
 
@@ -17,6 +17,7 @@ A comprehensive project document covering full architecture, module breakdowns, 
 
 ### 1. Setup Virtual Environment & Dependencies
 ```bash
+sudo apt update && sudo apt install -y util-linux python3-venv python3-tk
 cd ~/smart_autopsy
 python3 -m venv .venv
 source .venv/bin/activate
@@ -52,6 +53,7 @@ smart_autopsy/
 ├── PROJECT_DOCUMENTATION.md    # Detailed architecture & progress report
 ├── main.py                     # Application entry point & environment validation
 ├── requirements.txt            # Python dependencies
+├── LICENSE                     # GNU General Public License, version 3
 ├── core/
 │   ├── __init__.py             # Core package initializer
 │   ├── safety.py               # Source/destination separation checks
@@ -60,6 +62,8 @@ smart_autopsy/
 │   ├── audit.py                # Append-only investigation audit log
 │   ├── diagnostics.py          # Explains problems found in a finished scan
 │   ├── ownership.py            # Gives recovered files to the sudo user
+│   ├── applog.py               # Runtime log file in the user's home
+│   ├── version.py              # The application version
 │   ├── parsers.py              # Module 2a: Finds where each file ends
 │   └── carver.py               # Module 2: File carving engine, signature matching & hashing
 ├── gui/
@@ -67,3 +71,9 @@ smart_autopsy/
 │   └── dashboard.py            # CustomTkinter dark-mode forensic dashboard
 └── tests/                      # Unit and recovery tests
 ```
+
+---
+
+## License
+
+Smart Autopsy is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It comes with no warranty. See [LICENSE](LICENSE).

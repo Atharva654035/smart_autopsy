@@ -33,7 +33,7 @@ if sys.version_info < (3, 9):
     sys.exit(
         "Smart Autopsy requires Python 3.9 or newer.\n"
         f"Current version: {sys.version}\n"
-        "Upgrade with: sudo apt install python3.11"
+        "Upgrade with: sudo apt install python3"
     )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -56,13 +56,32 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler(
-            os.path.join(os.path.dirname(__file__), "smart_autopsy.log"),
-            mode="a", encoding="utf-8",
-        ),
     ],
 )
 log = logging.getLogger("smart_autopsy.main")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Ensure the venv or project root is on sys.path so relative imports work
+# when the script is launched from any working directory.
+# ─────────────────────────────────────────────────────────────────────────────
+_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Log file — in the user's home.  The application still runs without it.
+# ─────────────────────────────────────────────────────────────────────────────
+from core.applog import default_log_path, open_log_handler  # noqa: E402
+from core.version import __version__  # noqa: E402
+
+try:
+    _file_handler = open_log_handler()
+    _file_handler.setFormatter(logging.getLogger().handlers[0].formatter)
+    logging.getLogger().addHandler(_file_handler)
+except OSError as exc:
+    log.warning("No log file: %s cannot be written (%s).", default_log_path(), exc)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -82,15 +101,6 @@ else:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Ensure the venv or project root is on sys.path so relative imports work
-# when the script is launched from any working directory.
-# ─────────────────────────────────────────────────────────────────────────────
-_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-if _PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, _PROJECT_ROOT)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Import GUI (after path fixup)
 # ─────────────────────────────────────────────────────────────────────────────
 try:
@@ -98,11 +108,9 @@ try:
 except ImportError as exc:
     sys.exit(
         f"Failed to import GUI components: {exc}\n\n"
-        "Ensure all dependencies are installed:\n"
-        "    pip install -r requirements.txt\n\n"
-        "If you are using a virtual environment:\n"
-        "    source .venv/bin/activate\n"
-        "    pip install -r requirements.txt"
+        "A required component is missing.  If you installed Smart Autopsy as a\n"
+        "package, reinstall it.  If you run it from source, install the packages\n"
+        "listed in requirements.txt."
     )
 
 
@@ -114,12 +122,13 @@ def main() -> None:
     """Instantiate and run the Smart Autopsy GUI application."""
     log.info(
         "═" * 60 + "\n"
-        "  Smart Autopsy v2.0 starting up\n"
+        "  Smart Autopsy v%s starting up\n"
         "  Platform : %s\n"
         "  Python   : %s\n"
         "  Root     : %s\n"
         "  PID      : %d\n"
         + "═" * 60,
+        __version__,
         sys.platform,
         sys.version.split()[0],
         "yes" if _IS_ROOT else "no (image-only mode)",

@@ -81,6 +81,7 @@ from core.diagnostics import (
 from core.ownership import default_export_dir
 from core.report import CaseInfo, ReportError, ScanRecord, generate_report
 from core.safety import SafetyCheckError, assess_source_output
+from core.version import __version__
 
 log = logging.getLogger("smart_autopsy.dashboard")
 
@@ -266,7 +267,7 @@ class SmartAutopsyApp(ctk.CTk):
         ).pack(side="left", padx=(0, 14))
 
         ctk.CTkLabel(
-            left, text="Digital Forensics Platform  v2.0",
+            left, text=f"Digital Forensics Platform  v{__version__}",
             font=FONT_SMALL, text_color=C["fg_secondary"],
         ).pack(side="left")
 
@@ -825,7 +826,7 @@ class SmartAutopsyApp(ctk.CTk):
             messagebox.showerror(
                 "Insufficient Privileges",
                 "Reading a raw block device requires root privileges.\n\n"
-                "Restart Smart Autopsy with:\n    sudo python3 main.py",
+                "Close Smart Autopsy and start it again as administrator (root).",
             )
             return
 
@@ -1099,7 +1100,7 @@ class SmartAutopsyApp(ctk.CTk):
             self.after(0, self._on_scan_complete, saved, str(exc), "failed")
         except PermissionError:
             self.after(0, self._on_scan_complete, saved,
-                "Permission denied.  Restart with sudo.", "failed")
+                "Permission denied.  Restart as administrator (root).", "failed")
         except Exception as exc:  # noqa: BLE001
             self.after(0, self._on_scan_complete, saved, f"Unexpected error: {exc}", "failed")
 
