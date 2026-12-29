@@ -276,14 +276,22 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
     glyphs = pdfmetrics.getFont(regular).face.charToGlyph
     replaced = False
 
+    def showable(char: str) -> bool:
+        """Whether the PDF can both draw *char* and keep it as readable text.
+
+        reportlab writes an invalid text mapping for code points above U+FFFF,
+        so those would be lost on search or copy even if the font has a glyph.
+        """
+        return ord(char) <= 0xFFFF and ord(char) in glyphs and char.isprintable()
+
     def text(value: Any) -> str:
-        """Escape *value*; show characters the font lacks as code points."""
+        """Escape *value*; show unsupported characters as code points."""
         nonlocal replaced
         if value is None or value == "":
             return UNAVAILABLE
         out = []
         for char in str(value):
-            if ord(char) in glyphs and char.isprintable():
+            if showable(char):
                 out.append(char)
             else:
                 replaced = True
@@ -517,13 +525,13 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
     notices = list(report["notices"])
     if replaced:
         notices.append(
-            "Characters that the PDF font cannot show appear as \\u{code}. "
+            "Characters that the PDF cannot show reliably appear as \\u{code}. "
             "The JSON report keeps the original text."
         )
     story += [Paragraph(f"• {text(item)}", body) for item in notices]
 
     def one_line(value: str, limit: int) -> str:
-        value = "".join(c if ord(c) in glyphs and c.isprintable() else "?" for c in value)
+        value = "".join(c if showable(c) else "?" for c in value)
         return value if len(value) <= limit else value[:limit - 1] + "…"
 
     footer = one_line(f"Smart Autopsy  |  Case ID: {case['case_id'] or UNAVAILABLE}", 110)
@@ -659,7 +667,10 @@ def generate_report(
         raise ReportError("Choose a folder for the report.")
     destination = os.path.abspath(os.path.expanduser(destination))
 
-    generated_at = datetime.now().astimezone()
+    # One timestamp for the filename and for every format's content.
+    generated_at = datetime.now()
+    if generated_at.tzinfo is None:   # keep a zone that is already known
+        generated_at = generated_at.astimezone()
     case_part = re.sub(r"[^A-Za-z0-9._-]+", "_", case.case_id).strip("._")[:60]
     stem = "_".join(filter(None, (
         "SmartAutopsy_Report", case_part, generated_at.strftime("%Y%m%d_%H%M%S")
