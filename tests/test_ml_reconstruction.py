@@ -72,6 +72,22 @@ class TestPng(ReconstructionCase):
         expected = image.put(content, [(10, 4), (40, 9)])
         self.assert_rebuilt(self.attempts(image), content, expected)
 
+    def test_last_cluster_is_followed_by_blank_space(self):
+        # Off the block grid, the last cluster reaches into a block that is blank.
+        def blank_after(image, extents):
+            for _, start, length in extents:
+                end = start + length
+                image.data[end:image.offset(-(-(end - image.phase) // 4096) + 3)] = \
+                    bytes(image.offset(-(-(end - image.phase) // 4096) + 3) - end)
+
+        for phase in (0, 512, 1536, 3584):
+            for content in (png(3), archive(4), archive(5, docx=True)):
+                with self.subTest(phase=phase, kind=content[:4]):
+                    image = Image(100, phase=phase)
+                    expected = image.put(content, [(10, 2), (40, 99)])
+                    blank_after(image, expected[-1:])
+                    self.assert_rebuilt(self.attempts(image), content, expected)
+
     def test_every_position_of_the_break(self):
         # Chunk headers and stored CRCs fall on every side of a cluster edge.
         for idat in (4084, 4085, 4086, 4087, 4088, 4092, 4096, 1 << 20):

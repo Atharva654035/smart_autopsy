@@ -20,7 +20,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 log = logging.getLogger("smart_autopsy.ml.store")
 
 TOP_CLASSES = 3                          # scores kept for each block
-CLASSIFIED, EXCLUDED = 1, 2              # flags
+CLASSIFIED, EXCLUDED, PADDING = 1, 2, 4  # flags
 _SPACE_CHECK_BYTES = 64 * 1024 * 1024
 
 
@@ -40,7 +40,8 @@ class FragmentStore:
         self.scores = array("f")
         self.count = 0                   # slots that are completely written
 
-        self.blank_blocks = 0            # padding: not stored
+        self.blank_blocks = 0            # padding: never classified
+        self.padding_kept = 0            # blank blocks that are stored all the same
         self.incomplete_blocks = 0       # cut by a read gap or the end of data
         self.not_stored = 0              # refused because the workspace was full
 
@@ -84,6 +85,7 @@ class FragmentStore:
             if block[16:] == block[:-16]:   # one short pattern repeated: padding
                 self.blank_blocks += 1
                 self._append(base + run, data[run:pos])
+                self._keep_padding(base + pos, block)
                 run = pos + size
             pos += size
         self._append(base + run, data[run:pos])
@@ -95,7 +97,7 @@ class FragmentStore:
             self.incomplete_blocks += 1
             self._tail = b""
 
-    def _append(self, offset: int, data: bytes) -> None:
+    def _append(self, offset: int, data: bytes, flag: int = 0) -> None:
         size = self.block_size
         wanted = len(data) // size
         if not wanted:
@@ -117,10 +119,22 @@ class FragmentStore:
             view = view[self._writer.write(view):]
         with self._lock:
             self.offsets.extend(range(offset, offset + room * size, size))
-            self.flags.extend(bytes(room))
+            self.flags.extend(bytes([flag]) * room)
             self.classes.extend(bytes(room * TOP_CLASSES))
             self.scores.extend([0.0] * (room * TOP_CLASSES))
             self.count += room
+            self.padding_kept += room if flag else 0
+
+    def _keep_padding(self, offset: int, block: bytes) -> None:
+        """Store a blank block if it directly follows data.
+
+        Files start at a 512-byte sector, not always on the grid of larger blocks.
+        Then the last cluster of a file can reach into the blank block after it.
+        """
+        if (self.block_size <= 512 or self._full or not 0 < self.count < self.max_blocks
+                or self.offsets[-1] != offset - self.block_size or self.flags[-1] & PADDING):
+            return
+        self._append(offset, block, PADDING)
 
     def exclude(self, start: int, end: int) -> None:
         """Exclude blocks that lie completely inside a file already accounted for."""

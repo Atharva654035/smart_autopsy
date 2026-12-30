@@ -150,7 +150,7 @@ The carver follows a file from its header to its end, so it needs the file in on
 
 #### How it works
 1. `AnalysisScanner`, a `DriveScanner` with the same behaviour, hands a copy of each window to the analysis. The evidence is read once, by one thread.
-2. `fragment_store.py` cuts the data into 4096- or 512-byte blocks on a fixed grid and keeps their absolute offsets. Overlaps are skipped, data is never joined across an unreadable region, padding and blank blocks are dropped, and blocks cut by a gap or by the end of the data are counted but not used. Blocks wait in a temporary workspace (`.ml_workspace_…`) in the export folder, which has passed the storage safety check. It is deleted at the end.
+2. `fragment_store.py` cuts the data into 4096- or 512-byte blocks on a fixed grid and keeps their absolute offsets. Overlaps are skipped, data is never joined across an unreadable region, padding and blank blocks are dropped (except the first one after data, which can hold the end of a file; it is not classified), and blocks cut by a gap or by the end of the data are counted but not used. Blocks wait in a temporary workspace (`.ml_workspace_…`) in the export folder, which has passed the storage safety check. It is deleted at the end.
 3. One worker thread classifies the blocks and stores the best three types and scores of each.
 4. After the scan, the worker looks for PNG headers and ZIP end records and follows each file cluster by cluster:
    - **PNG**: when a chunk's CRC-32 no longer matches, other clusters are tried until it does. The CRC of every combination is calculated from one CRC per cluster, so 100,000 clusters take seconds. The image data must also keep decompressing correctly.

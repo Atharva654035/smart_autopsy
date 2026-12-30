@@ -134,7 +134,7 @@ class FragmentAnalysis:
         return {
             "state": self.state, "message": self.message,
             "blocks_analyzed": self._analyzed, "candidates": self._candidates,
-            "blocks_stored": store.count if store else 0,
+            "blocks_stored": store.count - store.padding_kept if store else 0,
             "blocks_not_stored": store.not_stored if store else 0,
             "scan_finished": self._input_done,
             "attempts": self._attempts, "attempts_total": self._attempts_total,
@@ -453,7 +453,7 @@ class FragmentAnalysis:
                 "block_size": self._spec.block_size,
                 "blocks_analyzed": self._analyzed,
                 "blocks_failed": self._failed_blocks,
-                "blocks_stored": store.count if store else 0,
+                "blocks_stored": store.count - store.padding_kept if store else 0,
                 "blocks_blank": store.blank_blocks if store else 0,
                 "blocks_incomplete": store.incomplete_blocks if store else 0,
                 "blocks_beyond_workspace_limit": store.not_stored if store else 0,

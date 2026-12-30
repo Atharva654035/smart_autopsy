@@ -7,7 +7,7 @@ import os
 import unittest
 from unittest import mock
 
-from core.ml.fragment_store import EXCLUDED, FragmentStore
+from core.ml.fragment_store import EXCLUDED, PADDING, FragmentStore
 from core.ml.pipeline import AnalysisScanner
 from core.scanner import DriveScanner
 from tests.ml_fixtures import TempDir, noise
@@ -62,12 +62,16 @@ class TestBlocks(StoreCase):
         self.assertEqual(windows, list(scanner.read_blocks()))
         scanner.close()
 
-    def test_padding_is_counted_but_not_stored(self):
+    def test_only_the_first_padding_block_after_data_is_kept(self):
         data = (noise(4096, 4) + bytes(8192) + b"\xff" * 4096 + b"\xde\xad\xbe\xef" * 1024
                 + noise(4096, 5))
         store = self.store()
         self.scan(data, store)
-        self.assertEqual(list(store.offsets), [0, 5 * 4096])
+        self.assertEqual(list(store.offsets), [0, 4096, 5 * 4096])
+        self.assertEqual(list(store.flags), [0, PADDING, 0])
+        self.assertEqual(store.padding_kept, 1)
+        slots, content, _ = store.pending(0, 10)        # padding is never classified
+        self.assertEqual((slots, content), ([0, 2], data[:4096] + data[-4096:]))
         self.assertEqual(store.blank_blocks, 4)
 
     def test_data_is_never_joined_across_an_unreadable_region(self):
