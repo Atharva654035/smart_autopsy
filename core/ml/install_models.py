@@ -22,7 +22,7 @@ from .fifty_adapter import (
 
 _RAW = SOURCE_URL.replace("github.com", "raw.githubusercontent.com") + "/" + SOURCE_COMMIT
 FILES = {   # path in the FiFTy repository: SHA-256
-    "LICENSE": "f43e9abfbd58fffe8ce1ae0c982dcbd4270f2c0293f0b1f0950947576358b4b7",
+    "LICENSE": "6f3e2e19b71383cc3ee4b91e0450522f865bc2cb52331a74f4aacc0faf3978d2",
     f"fifty/utilities/{LABELS_FILE}": LABELS_SHA256,
     **{f"fifty/utilities/models/{spec.filename}": spec.sha256 for spec in MODELS.values()},
 }
@@ -31,7 +31,9 @@ FILES = {   # path in the FiFTy repository: SHA-256
 def _fetch(path: str, folder: Optional[str]) -> bytes:
     if folder is not None:
         with open(os.path.join(folder, *path.split("/")), "rb") as handle:
-            return handle.read()
+            data = handle.read()
+        # Git on Windows may check text files out with CRLF line endings.
+        return data.replace(b"\r\n", b"\n") if path == "LICENSE" else data
     with urllib.request.urlopen(f"{_RAW}/{path}", timeout=60) as response:
         return response.read(64 * 1024 * 1024)
 
