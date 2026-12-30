@@ -13,7 +13,7 @@ import logging
 import os
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from xml.sax.saxutils import escape
@@ -29,6 +29,7 @@ log = logging.getLogger("smart_autopsy.report")
 
 FORMATS: Tuple[str, ...] = ("pdf", "json")
 SCHEMA_VERSION: str = "1.1"
+ML_SCHEMA_VERSION: str = "1.2"   # used only when there is an ML analysis section
 UNAVAILABLE: str = "Unavailable"
 LOGO_PATH: str = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "logo.png"
@@ -76,6 +77,7 @@ class ScanRecord:
     write_errors: Tuple[str, ...] = ()           # files found but not saved
     skipped_small: Optional[int] = None
     skipped_incomplete: Optional[int] = None
+    ml: Optional[Dict[str, Any]] = None          # core.ml summary; None if not used
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -139,6 +141,8 @@ def build_report(
     audit: Optional[AuditHistory] = None,
 ) -> Dict[str, Any]:
     """Return the report as JSON-compatible data."""
+    if record.ml is not None:
+        return _with_ml(record, build_report(replace(record, ml=None), case, generated_at, audit))
     device = record.device
     by_status = Counter(item.condition for item in record.files)
     by_type = Counter(item.file_type or UNAVAILABLE for item in record.files)
@@ -205,6 +209,23 @@ def build_report(
         },
         "notices": _notices(record, audit),
     }
+
+
+def _with_ml(record: ScanRecord, report: Dict[str, Any]) -> Dict[str, Any]:
+    """Add the optional ML section to a report.  Everything else stays the same."""
+    report["report"]["schema_version"] = ML_SCHEMA_VERSION
+    report["diagnostics"] = diagnose(record).to_dict()
+    report["ml_analysis"] = record.ml
+    report["notices"] += [
+        "The recovered files and the recovery summary cover conventional recovery only. "
+        "ML-assisted reconstructions are listed separately.",
+        "A classification score is a model's confidence in the type of one fragment. It is "
+        "not a probability that fragments belong together or that a file is genuine.",
+        "ML-assisted reconstructions were joined from separate areas of the source. They "
+        "were accepted because the file format's own checksums match, not because of "
+        "classification scores.",
+    ]
+    return report
 
 
 def render_json(report: Dict[str, Any]) -> bytes:
@@ -493,6 +514,83 @@ def render_pdf(report: Dict[str, Any]) -> bytes:
         ))
     else:
         story.append(Paragraph("No files were recovered.", body))
+
+    ml = report.get("ml_analysis")
+    if ml is not None:
+        model, coverage = ml["model"], ml["coverage"]
+        kinds, rebuilt = ml["classification"], ml["reconstruction"]
+        index = kinds["fragment_list"]
+        story += [room, Paragraph("ML fragment analysis (separate from conventional recovery)",
+                                  section), fields([
+            ("Result", text(f"{(ml['status'] or UNAVAILABLE).capitalize()}: {ml['message']}")),
+            ("Model", UNAVAILABLE if model is None else text(
+                f"{model['name']} {model['version']}, {model['file']}, scenario "
+                f"{model['scenario']}, {model['classes']} types")),
+            ("Model SHA-256", text(model["sha256"] if model else None)),
+            ("Fragments classified", f"{coverage['blocks_analyzed']:,} blocks of "
+                                     f"{coverage['block_size']:,} bytes"),
+            ("Not classified", f"{coverage['blocks_blank']:,} blank, "
+                               f"{coverage['blocks_incomplete']:,} incomplete, "
+                               f"{coverage['blocks_failed']:,} failed, "
+                               f"{coverage['blocks_beyond_workspace_limit']:,} beyond the "
+                               "workspace limit"),
+            ("Predicted types", text(", ".join(
+                f"{kind}: {count:,}" for kind, count in kinds["predicted_types"].items()))),
+            ("Uncertain fragments", f"{kinds['uncertain_fragments']:,} with a best score below "
+                                    f"{kinds['candidate_score']}"),
+            ("Full fragment list", text(index["location"] if index else None)),
+            ("Reconstruction attempts", f"{rebuilt['attempts']:,} ({rebuilt['validated']:,} "
+                                        f"validated, {rebuilt['inconclusive']:,} inconclusive, "
+                                        f"{rebuilt['stored_in_one_piece']:,} not fragmented)"),
+            ("Files not saved", text("; ".join(rebuilt["export_errors"]) or "None")),
+        ])]
+        story += [room, Paragraph("ML-assisted reconstructions", section)]
+        if ml["reconstructed_files"]:
+            story.append(listing(
+                ["Filename", "Type", "Size", "Fragments (disk offset + length)",
+                 "Classification evidence", "Method and validation", "MD5 / SHA-256"],
+                [[Paragraph(value, cell) for value in (
+                    text(item["filename"]), text(item["file_type"]), size(item["size_bytes"]),
+                    f"{item['fragment_count']:,} fragments<br/>" + "<br/>".join(
+                        f"0x{part['disk_offset']:08X} + {part['length']:,}"
+                        for part in item["fragments"]),
+                    "<br/>".join(text(
+                        ", ".join(f"{kind} {count}" for kind, count
+                                  in part["predicted_types"].items())
+                        + f" (mean score {part['mean_top_score']})")
+                        for part in item["classification_evidence"]),
+                    f"{text(item['reconstruction_method'])}<br/>"
+                    f"Status: {text(item['validation_status'])}<br/>"
+                    + "<br/>".join(f"• {text(check)}" for check in item["validation_checks"])
+                    + "<br/>Missing or damaged regions: "
+                    + text(item["missing_or_damaged_regions"] or "none"),
+                    f"MD5<br/>{text(item['md5'])}<br/>SHA-256<br/>{text(item['sha256'])}",
+                )] for item in ml["reconstructed_files"]],
+                [92, 32, 56, 120, 130, 160, width - 590],
+            ))
+        else:
+            story.append(Paragraph("No file was reconstructed.", body))
+        if ml["inconclusive_attempts"]:
+            story += [room, Paragraph("Inconclusive reconstruction attempts", section), listing(
+                ["Type", "Start offset", "Verified so far", "Reason"],
+                [[Paragraph(value, cell) for value in (
+                    text(item["file_type"]),
+                    text(None if item["start_offset"] is None
+                         else f"0x{item['start_offset']:08X}"),
+                    f"{item['verified_bytes']:,} bytes", text(item["reason"]),
+                )] for item in ml["inconclusive_attempts"]],
+                [50, 100, 100, width - 250],
+            )]
+        if kinds["candidate_runs"]:
+            shown = kinds["candidate_runs"][:100]
+            story += [room, Paragraph(
+                f"Classified fragments awaiting reconstruction ({len(shown):,} of "
+                f"{kinds['candidate_run_total']:,} areas)", section), listing(
+                ["Predicted type", "Disk offset", "Blocks", "Mean score"],
+                [[Paragraph(text(value), cell) for value in (
+                    item["type"], f"0x{item['offset']:08X}", item["blocks"], item["mean_score"],
+                )] for item in shown], [100, 130, 100, width - 330],
+            )]
 
     def describe(details: Dict[str, Any]) -> str:
         parts = []

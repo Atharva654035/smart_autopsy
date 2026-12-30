@@ -33,6 +33,8 @@ Recommends:
 Suggests:
  ewf-tools,
  gddrescue,
+ python3-h5py,
+ python3-numpy,
 Description: graphical file carving and recovery tool for digital forensics
  Smart Autopsy recovers deleted files from raw disk images by searching for
  the structure of known file types, without relying on a file system. It

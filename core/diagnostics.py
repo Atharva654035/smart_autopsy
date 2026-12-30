@@ -184,6 +184,29 @@ def diagnose(record: "ScanRecord") -> Diagnosis:
             f"{_bytes_to_human(MIN_FILE_BYTES)} were found and not saved.")
         reasons.append(f"fragments under {_bytes_to_human(MIN_FILE_BYTES)} are not saved")
 
+    # ── Optional ML fragment analysis ─────────────────────────────────────
+    ml = record.ml
+    if ml is not None:
+        rebuilt, coverage = ml["reconstruction"], ml["coverage"]
+        if ml["status"] == "completed":
+            add("ml_result", INFO, "ML fragment analysis finished",
+                f"{coverage['blocks_analyzed']:,} fragment(s) were classified. "
+                f"{rebuilt['validated']:,} file(s) were reassembled and validated; "
+                f"{rebuilt['inconclusive']:,} attempt(s) were inconclusive.")
+        else:
+            add("ml_not_complete", INFO, "ML fragment analysis did not finish",
+                f"{ml['message']} Conventional recovery was not affected.",
+                "Install the FiFTy models to use ML fragment analysis (see README.md)."
+                if ml["status"] == "unavailable" else None)
+        if coverage["blocks_beyond_workspace_limit"]:
+            add("ml_partial_coverage", INFO, "Part of the source was not analysed for fragments",
+                f"{coverage['blocks_beyond_workspace_limit']:,} block(s) did not fit in the "
+                "temporary workspace. Conventional recovery covered them as usual.")
+        if rebuilt["export_errors"]:
+            add("ml_not_saved", WARNING, "Some ML analysis results could not be saved",
+                "\n".join(rebuilt["export_errors"][:3]),
+                "Check that the export folder is writable and its drive is connected.")
+
     # ── What was searched for ─────────────────────────────────────────────
     unsearched = [name for name in _ALL_TYPES if name not in record.file_types]
     if record.file_types and unsearched:

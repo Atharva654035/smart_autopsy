@@ -44,7 +44,7 @@ import tkinter as tk
 from dataclasses import replace
 from datetime import datetime
 from tkinter import filedialog, messagebox
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 
@@ -78,6 +78,8 @@ from core.diagnostics import (
     Diagnosis,
     diagnose,
 )
+from core.ml import pipeline as ml_pipeline
+from core.ml.fifty_adapter import DEFAULT_MODEL, MODELS
 from core.ownership import default_export_dir
 from core.report import CaseInfo, ReportError, ScanRecord, generate_report
 from core.safety import SafetyCheckError, assess_source_output
@@ -145,6 +147,7 @@ FONT_STAT   = ("JetBrains Mono", 11, "bold")
 TABLE_COLS = [
     ("File Name",    3, 160),
     ("Type",         1,  60),
+    ("Recovery",     1, 120),
     ("Start Offset", 2, 110),
     ("Size",         1,  80),
     ("Condition",    1,  80),
@@ -156,6 +159,23 @@ HEALTH_COLORS = {
     HEALTH_GOOD:      C["fg_success"],
     HEALTH_ATTENTION: C["fg_warning"],
     HEALTH_PROBLEMS:  C["fg_danger"],
+}
+
+# "Recovery" column: how each row of the evidence table was obtained.
+CONVENTIONAL    = "Conventional"
+ML_REBUILT      = "ML-assisted"
+ML_FRAGMENT     = "ML fragment"
+ML_INCONCLUSIVE = "ML inconclusive"
+
+ML_STATE_TEXT = {
+    ml_pipeline.WAITING:        "waiting for data",
+    ml_pipeline.LOADING:        "loading the FiFTy model",
+    ml_pipeline.CLASSIFYING:    "classifying fragments",
+    ml_pipeline.RECONSTRUCTING: "reconstructing files",
+    ml_pipeline.COMPLETED:      "completed",
+    ml_pipeline.CANCELLED:      "stopped by the user",
+    ml_pipeline.UNAVAILABLE:    "not available",
+    ml_pipeline.FAILED:         "failed",
 }
 
 # How each scan outcome is recorded in the audit log.
@@ -180,6 +200,11 @@ class SmartAutopsyApp(ctk.CTk):
     _audit:       Optional[AuditLog]   = None
     _diagnosis:   Optional[Diagnosis]  = None
     _closing:     bool = False   # close the window once the scan has stopped
+
+    # Optional ML fragment analysis.  None and False when it is not used.
+    _ml:          Optional[ml_pipeline.FragmentAnalysis] = None
+    _ml_active:   bool = False   # from the start of a scan to the last ML result
+    _ml_var:      Optional[tk.BooleanVar] = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -505,6 +530,8 @@ class SmartAutopsyApp(ctk.CTk):
         )
         self._health_label.pack(side="left", fill="x", expand=True, padx=14)
 
+        self._build_ml_strip(panel)
+
         # ttk.Treeview inside a CTkScrollableFrame wrapper frame
         tree_outer = ctk.CTkFrame(panel, fg_color=C["bg_card"], corner_radius=0)
         tree_outer.pack(fill="both", expand=True, padx=0, pady=0)
@@ -565,6 +592,54 @@ class SmartAutopsyApp(ctk.CTk):
         # Alternating row tags
         self._tree.tag_configure("odd",  background=C["bg_table_row"])
         self._tree.tag_configure("even", background=C["bg_table_alt"])
+
+        for tag, color in ((ML_REBUILT, "fg_success"), (ML_FRAGMENT, "fg_secondary"),
+                           (ML_INCONCLUSIVE, "fg_warning")):
+            self._tree.tag_configure(tag, foreground=C[color])
+
+    def _build_ml_strip(self, panel: ctk.CTkFrame) -> None:
+        """Option, status and progress of the ML fragment analysis."""
+        strip = ctk.CTkFrame(panel, fg_color=C["bg_card"], corner_radius=0)
+        strip.pack(fill="x")
+        row = ctk.CTkFrame(strip, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(2, 2))
+
+        self._ml_var = tk.BooleanVar(self, value=False)
+        self._ml_check = ctk.CTkCheckBox(
+            row, text="ML fragment analysis", variable=self._ml_var,
+            font=FONT_SMALL, text_color=C["fg_primary"],
+            fg_color=C["btn_browse"], hover_color=C["btn_browse_hv"],
+            border_color=C["border"], width=16, height=16,
+            command=self._on_ml_toggled,
+        )
+        self._ml_check.pack(side="left")
+        self._ml_model_var = tk.StringVar(self, value=MODELS[DEFAULT_MODEL].title)
+        self._ml_menu = ctk.CTkOptionMenu(
+            row, variable=self._ml_model_var,
+            values=[spec.title for spec in MODELS.values()],
+            width=190, height=26, corner_radius=6, font=FONT_SMALL, dropdown_font=FONT_MONO,
+            fg_color=C["bg_input"], button_color=C["btn_browse"],
+            button_hover_color=C["btn_browse_hv"], text_color=C["fg_primary"],
+        )
+        self._ml_menu.pack(side="left", padx=10)
+        self._btn_ml = ctk.CTkButton(
+            row, text="ML Results", width=110, height=28, corner_radius=6, font=FONT_SMALL,
+            fg_color=C["btn_browse"], hover_color=C["btn_browse_hv"],
+            state="disabled", command=self._open_ml_results,
+        )
+        self._btn_ml.pack(side="right")
+        self._ml_progress = ctk.CTkProgressBar(
+            row, width=140, height=8, corner_radius=4,
+            fg_color=C["prog_bg"], progress_color=C["fg_success"],
+        )
+        self._ml_progress.set(0)
+        self._ml_progress.pack(side="right", padx=10)
+
+        self._ml_label = ctk.CTkLabel(
+            strip, text="ML analysis: off", font=FONT_SMALL,
+            text_color=C["fg_secondary"], anchor="w", justify="left", wraplength=780,
+        )
+        self._ml_label.pack(fill="x", padx=14, pady=(0, 4))
 
     def _build_footer(self) -> None:
         """Bottom status bar: elapsed time."""
@@ -867,6 +942,7 @@ class SmartAutopsyApp(ctk.CTk):
             path=target, output_directory=dest,
             file_types=list(self._scan_record.file_types),
         )
+        self._start_ml(investigation, target, dest, device_info)
 
         # Launch background thread
         self._scan_thread = threading.Thread(
@@ -875,6 +951,144 @@ class SmartAutopsyApp(ctk.CTk):
             daemon=True,
         )
         self._scan_thread.start()
+
+    # ──────────────────────────────────────────────────────────────────────
+    # ML fragment analysis (optional)
+    # ──────────────────────────────────────────────────────────────────────
+
+    def _start_ml(
+        self, investigation: Optional[str], target: str, dest: str,
+        device: Optional[Dict[str, object]],
+    ) -> None:
+        """Start the fragment analysis of a new scan, if it is switched on."""
+        self._ml, self._ml_active = None, False
+        if self._ml_var is None:
+            return
+        enabled = self._ml_var.get()
+        model = next((spec for spec in MODELS.values()
+                      if enabled and spec.title == self._ml_model_var.get()), None)
+        self._log_event(
+            investigation, audit.ML_STATUS, audit.SUCCESS,
+            "ML fragment analysis is enabled for this scan." if enabled
+            else "ML fragment analysis is disabled for this scan.",
+            enabled=enabled, model=model.filename if model else None,
+        )
+        self._btn_ml.configure(state="disabled")
+        self._ml_progress.set(0)
+        self._on_ml_toggled()
+        if model is None:
+            return
+        self._ml_check.configure(state="disabled")
+        self._ml_menu.configure(state="disabled")
+
+        def on_finished(summary: Dict[str, Any]) -> None:
+            try:
+                self.after(0, self._on_ml_finished, summary)
+            except (RuntimeError, tk.TclError):
+                log.debug("The window was closed before the ML analysis ended.")
+
+        self._ml = ml_pipeline.FragmentAnalysis(
+            target, dest, self._scan_record.file_types, investigation, device, model.key,
+            on_event=lambda event, result, description, **details: self._log_event(
+                investigation, event, result, description, **details),
+            on_finished=on_finished,
+        )
+        self._ml_active = True
+        self._ml.start()
+        self._poll_ml()
+
+    def _on_ml_toggled(self) -> None:
+        self._ml_label.configure(
+            text="ML analysis: on for the next scan. It continues after the scan and can take "
+                 "much longer than the scan itself." if self._ml_var.get() else "ML analysis: off",
+            text_color=C["fg_secondary"])
+
+    def _poll_ml(self) -> None:
+        """Show the analysis progress until it ends.  Runs on the main thread."""
+        if not self._ml_active or self._ml is None:
+            return
+        now = self._ml.progress()
+        text = f"ML analysis: {ML_STATE_TEXT[now['state']]}"
+        done, total = 0, 0
+        if now["state"] == ml_pipeline.CLASSIFYING:
+            done, total = now["blocks_analyzed"], now["blocks_stored"]
+            text += (f"  |  {done:,} of {total:,} fragments"
+                     + ("" if now["scan_finished"] else " read so far")
+                     + f"  |  {now['candidates']:,} candidate(s)")
+        elif now["state"] == ml_pipeline.RECONSTRUCTING:
+            done, total = now["attempts"], now["attempts_total"] or 0
+            text += (f"  |  {done:,}" + (f" of {total:,}" if total else "") + " attempt(s)"
+                     f"  |  {now['validated']:,} validated  |  "
+                     f"{now['inconclusive']:,} inconclusive")
+        elif now["message"]:
+            text += f"  |  {now['message']}"
+        self._ml_progress.set(min(done / total, 1.0) if total else 0)
+        self._ml_label.configure(text=text)
+        self.after(300, self._poll_ml)
+
+    def _on_ml_finished(self, summary: Dict[str, Any]) -> None:
+        """Runs on the main thread after the last ML result."""
+        self._ml_active = False
+        if self._is_scanning:      # cannot happen: the analysis waits for the scan
+            return
+        if self._scan_record is not None:
+            self._scan_record = replace(self._scan_record, ml=summary)
+            self._diagnosis = diagnose(self._scan_record)
+        if self._closing:
+            self._on_close()
+            return
+        self._btn_start.configure(state="normal")
+        self._btn_stop.configure(state="disabled")
+        self._ml_check.configure(state="normal")
+        self._ml_menu.configure(state="normal")
+        self._btn_ml.configure(state="normal")
+        if self._scan_record is not None:
+            self._show_health()
+
+        rebuilt = summary["reconstruction"]
+        completed = summary["status"] == ml_pipeline.COMPLETED
+        if completed:
+            self._ml_progress.set(1.0)
+        text = f"ML analysis: {ML_STATE_TEXT[summary['status']]}"
+        if completed:
+            text += (f"  |  {summary['coverage']['blocks_analyzed']:,} fragments classified  |  "
+                     f"{rebuilt['validated']:,} validated  |  "
+                     f"{rebuilt['inconclusive']:,} inconclusive")
+        else:
+            text += f"  |  {summary['message']}"
+        self._ml_label.configure(
+            text=text, text_color=C["fg_success"] if completed else C["fg_warning"])
+        self._status_var.set(self._status_var.get().split("  ML analysis")[0])
+        self._add_ml_rows(summary)
+        files = len(self._scan_record.files) if self._scan_record is not None else 0
+        self._table_count_label.configure(
+            text=f"{files} files recovered  |  {rebuilt['validated']} ML-assisted")
+
+    def _add_ml_rows(self, summary: Dict[str, Any]) -> None:
+        """List the ML results below the conventionally recovered files."""
+        def add(kind: str, name: str, file_type: str, offset: Optional[int], size: str,
+                condition: str, md5: str = "—", note: str = "—") -> None:
+            self._tree.insert("", "end", tags=(kind,), values=(
+                name, file_type, kind, "—" if offset is None else f"0x{offset:08X}",
+                size, condition, md5, note))
+
+        for item in summary["reconstructed_files"]:
+            add(ML_REBUILT, item["filename"], item["file_type"],
+                item["fragments"][0]["disk_offset"], self._human(item["size_bytes"]),
+                f"Validated, {item['fragment_count']} pieces", item["md5"][:8] + "…",
+                item["location"])
+        for item in summary["inconclusive_attempts"]:
+            add(ML_INCONCLUSIVE, "(not reconstructed)", item["file_type"],
+                item["start_offset"], "—", "Inconclusive", note=item["reason"])
+        block = summary["coverage"]["block_size"]
+        for item in summary["classification"]["candidate_runs"]:
+            add(ML_FRAGMENT, f"(fragment, {item['blocks']} block(s))", item["type"],
+                item["offset"], self._human(item["blocks"] * block), "Awaiting reconstruction",
+                note=f"Mean classification score {item['mean_score']}")
+
+    def _open_ml_results(self) -> None:
+        if self._scan_record is not None and self._scan_record.ml is not None:
+            MLResultsDialog(self, self._scan_record.ml)
 
     # ──────────────────────────────────────────────────────────────────────
     # Audit log
@@ -995,6 +1209,14 @@ class SmartAutopsyApp(ctk.CTk):
             self._status_var.set(
                 "Stopping the scan before closing… Close again to quit immediately.")
             return
+        if self._ml_active and self._ml is not None:
+            self._ml.cancel()
+            if not self._closing:
+                self._closing = True
+                self._status_var.set(
+                    "Stopping the ML analysis before closing… Close again to quit immediately.")
+                return
+            self._ml.join(3)       # gives it the chance to delete its workspace
         if self._is_scanning and self._scan_record is not None:
             self._log_event(
                 self._scan_record.investigation_id, audit.SCAN_CANCELLED, audit.CANCELLED,
@@ -1024,6 +1246,8 @@ class SmartAutopsyApp(ctk.CTk):
         """Signal the carver to stop after the current chunk."""
         if self._carver:
             self._carver.stop_flag = True
+        if self._ml_active and self._ml is not None:
+            self._ml.cancel()
         self._status_var.set("Stop requested — finishing current block…")
         self._btn_stop.configure(state="disabled")
 
@@ -1058,13 +1282,16 @@ class SmartAutopsyApp(ctk.CTk):
     ) -> None:
         """Background thread: runs carve_stream and posts results to the UI."""
         saved: List[CarvedFile] = []   # kept in case of an unexpected error
+        ml = self._ml if self._ml_active else None
 
         def on_file(item: CarvedFile) -> None:
             saved.append(item)
             self._on_file_saved(item)
+            if ml is not None:
+                ml.file_recovered(item)
 
         try:
-            scanner = DriveScanner(
+            scanner = (DriveScanner if ml is None else ml.scanner)(
                 target_path=target,
                 chunk_size=65536,
                 expected_device=expected_device,
@@ -1103,6 +1330,9 @@ class SmartAutopsyApp(ctk.CTk):
                 "Permission denied.  Restart as administrator (root).", "failed")
         except Exception as exc:  # noqa: BLE001
             self.after(0, self._on_scan_complete, saved, f"Unexpected error: {exc}", "failed")
+        finally:
+            if ml is not None:
+                ml.scan_finished(cancelled=self._carver.last_scan_cancelled)  # type: ignore[union-attr]
 
     def _on_progress(self, bytes_scanned: int, total_bytes: int, carved_count: int) -> None:
         """Called from the scan thread — marshals UI update to main thread."""
@@ -1144,8 +1374,10 @@ class SmartAutopsyApp(ctk.CTk):
     ) -> None:
         """Runs on the main thread when the scan thread exits."""
         self._is_scanning = False
-        self._btn_start.configure(state="normal")
-        self._btn_stop.configure(state="disabled")
+        # A running ML analysis belongs to this scan, so it ends before the next one.
+        self._btn_start.configure(state="disabled" if self._ml_active else "normal")
+        self._btn_stop.configure(
+            state="normal" if self._ml_active and scan_status != "cancelled" else "disabled")
         if self._scan_record is not None:
             carver = self._carver
             self._scan_record = replace(
@@ -1169,16 +1401,10 @@ class SmartAutopsyApp(ctk.CTk):
             self._diagnosis = diagnose(self._scan_record)
             self._log_scan_result(self._scan_record, self._diagnosis)
             if self._closing:
-                self._on_close()
+                if not self._ml_active:   # otherwise closed by _on_ml_finished
+                    self._on_close()
                 return
-            self._health_label.configure(
-                text=f"Scan health: {self._diagnosis.health}  |  "
-                     f"{self._diagnosis.count(CRITICAL)} critical, "
-                     f"{self._diagnosis.count(WARNING)} warning(s)",
-                text_color=HEALTH_COLORS[self._diagnosis.health],
-            )
-            self._btn_diagnosis.configure(state="normal")
-            self._btn_report.configure(state="normal")
+            self._show_health()
         if scan_status == "completed":
             self._progress.set(1.0)
 
@@ -1232,6 +1458,21 @@ class SmartAutopsyApp(ctk.CTk):
                 f"{h:02d}:{m:02d}:{s:02d}.{note}"
             )
 
+        if self._ml_active:
+            self._status_var.set(
+                self._status_var.get() + "  ML analysis is still running; Stop ends it.")
+
+    def _show_health(self) -> None:
+        """Show the diagnosis.  A report has to wait for a running ML analysis."""
+        self._health_label.configure(
+            text=f"Scan health: {self._diagnosis.health}  |  "
+                 f"{self._diagnosis.count(CRITICAL)} critical, "
+                 f"{self._diagnosis.count(WARNING)} warning(s)",
+            text_color=HEALTH_COLORS[self._diagnosis.health],
+        )
+        self._btn_diagnosis.configure(state="normal")
+        self._btn_report.configure(state="disabled" if self._ml_active else "normal")
+
     def _open_report_dialog(self) -> None:
         """Ask for the case details of the latest scan's report."""
         if self._scan_record is not None and not self._is_scanning:
@@ -1250,6 +1491,7 @@ class SmartAutopsyApp(ctk.CTk):
             values=(
                 cf.name,
                 cf.file_type,
+                CONVENTIONAL,
                 cf.offset_hex,
                 cf.human_size,
                 cf.condition,
@@ -1510,6 +1752,76 @@ class DiagnosticsDialog(ctk.CTkToplevel):
                 box.insert("end", f"{certainty}\n", "muted")
                 box.insert("end", f"{item.detail}\n\n")
         box.configure(state="disabled")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MLResultsDialog
+# ══════════════════════════════════════════════════════════════════════════════
+
+class MLResultsDialog(ctk.CTkToplevel):
+    """Shows the ML fragment analysis of one scan."""
+
+    def __init__(self, app: SmartAutopsyApp, summary: Dict[str, Any]) -> None:
+        super().__init__(app)
+        self.title("ML Fragment Analysis")
+        self.geometry("760x640")
+        self.minsize(520, 400)
+        self.configure(fg_color=C["bg_panel"])
+        self.transient(app)
+        box = ctk.CTkTextbox(
+            self, font=FONT_LABEL, wrap="word", fg_color=C["bg_card"],
+            text_color=C["fg_primary"],
+        )
+        box.pack(fill="both", expand=True, padx=18, pady=16)
+        box.tag_config("heading", foreground=C["fg_header"])
+        box.tag_config("muted", foreground=C["fg_secondary"])
+        for tag, text in self._lines(summary):
+            box.insert("end", text + "\n", tag)
+        box.configure(state="disabled")
+
+    @staticmethod
+    def _lines(summary: Dict[str, Any]) -> List[Tuple[str, str]]:
+        model, coverage = summary["model"], summary["coverage"]
+        kinds, rebuilt = summary["classification"], summary["reconstruction"]
+        lines = [
+            ("heading", "STATUS"),
+            ("", f"{ML_STATE_TEXT[summary['status']].capitalize()}. {summary['message']}"),
+            ("", f"Model: {model['name']} {model['file']}" if model else "Model: not loaded"),
+            ("heading", "\nCLASSIFICATION"),
+            ("muted", "A score is the model's confidence in the type of one fragment. It does "
+                      "not show that fragments belong together."),
+            ("", f"Fragments analysed: {coverage['blocks_analyzed']:,} "
+                 f"({coverage['block_size']:,} bytes each)"),
+            ("", f"Candidate fragments: {kinds['candidate_fragments']:,}   "
+                 f"Uncertain: {kinds['uncertain_fragments']:,}"),
+            ("", f"Not analysed: {coverage['blocks_blank']:,} blank, "
+                 f"{coverage['blocks_incomplete']:,} incomplete, "
+                 f"{coverage['blocks_failed']:,} failed, "
+                 f"{coverage['blocks_beyond_workspace_limit']:,} beyond the workspace limit"),
+            ("", "Predicted types: " + (", ".join(
+                f"{kind.upper()} {count:,}"
+                for kind, count in kinds["predicted_types"].items()) or "none")),
+        ]
+        if kinds["fragment_list"]:
+            lines.append(("", f"Full list: {kinds['fragment_list']['location']}"))
+        lines += [
+            ("heading", "\nRECONSTRUCTION"),
+            ("", f"Attempts: {rebuilt['attempts']:,}   Validated: {rebuilt['validated']:,}   "
+                 f"Inconclusive: {rebuilt['inconclusive']:,}   "
+                 f"Not fragmented: {rebuilt['stored_in_one_piece']:,}"),
+        ]
+        for item in summary["reconstructed_files"]:
+            lines += [("", f"\n• {item['filename']}  ({item['size_bytes']:,} bytes)"),
+                      ("muted", "Fragments: " + ", ".join(
+                          f"0x{part['disk_offset']:X} + {part['length']:,}"
+                          for part in item["fragments"])),
+                      ("muted", "Checks: " + "; ".join(item["validation_checks"])),
+                      ("muted", f"SHA-256: {item['sha256']}")]
+        for item in summary["inconclusive_attempts"]:
+            where = "" if item["start_offset"] is None else f" at 0x{item['start_offset']:X}"
+            lines.append(("", f"\n• {item['file_type']}{where}: {item['reason']}"))
+        lines += [("", f"Not saved: {error}") for error in rebuilt["export_errors"]]
+        return lines
 
 
 # ══════════════════════════════════════════════════════════════════════════════

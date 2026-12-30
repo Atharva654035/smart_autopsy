@@ -104,7 +104,7 @@ The system is structured as an extensible pipeline:
   - Asynchronous Start / Stop controls.
 - **Right Evidence Panel**:
   - `ttk.Treeview` styled table, filled when the scan ends. The file count updates during the scan.
-  - Columns: File Name, Type, Start Offset, Size, Condition, MD5 (first 8 characters), Export Path. SHA-256 is computed but not shown.
+  - Columns: File Name, Type, Recovery, Start Offset, Size, Condition, MD5 (first 8 characters), Export Path. SHA-256 is computed but not shown.
   - Alternating row styling and auto-scroll to latest carved artifact.
 - **Threading Model**:
   - File carving executes in a background daemon thread (`threading.Thread`).
@@ -139,6 +139,74 @@ The system is structured as an extensible pipeline:
 - Dual logging configuration (console stdout + `~/.local/state/smart_autopsy/smart_autopsy.log`, in the real user's home under `sudo`). If the file cannot be written, the application continues with the console log only.
 - Window geometry auto-centering on screen.
 
+### 3.8 ML Fragment Analysis (`core/ml/`, optional)
+
+#### Purpose
+The carver follows a file from its header to its end, so it needs the file in one piece. When a deleted file was stored in several places, only its beginning can be found that way. This subsystem copies the blocks that the scanner reads, uses FiFTy to estimate the file type of each one, and tries to put fragmented files back together. It is separate from the carver, off by default, and never changes conventional results.
+
+#### Classification is not reconstruction
+- **Classification** (FiFTy) answers "what type of file does this block look like?". A score is the model's confidence in that type. It is **not** a probability that two blocks belong together.
+- **Reconstruction** answers "which blocks form this file, and in what order?". FiFTy cannot do this. It is done by `reconstruction.py`, which accepts an order only if the format's own checksums prove it. Predictions only decide which blocks are tried first.
+
+#### How it works
+1. `AnalysisScanner`, a `DriveScanner` with the same behaviour, hands a copy of each window to the analysis. The evidence is read once, by one thread.
+2. `fragment_store.py` cuts the data into 4096- or 512-byte blocks on a fixed grid and keeps their absolute offsets. Overlaps are skipped, data is never joined across an unreadable region, padding and blank blocks are dropped, and blocks cut by a gap or by the end of the data are counted but not used. Blocks wait in a temporary workspace (`.ml_workspace_…`) in the export folder, which has passed the storage safety check. It is deleted at the end.
+3. One worker thread classifies the blocks and stores the best three types and scores of each.
+4. After the scan, the worker looks for PNG headers and ZIP end records and follows each file cluster by cluster:
+   - **PNG**: when a chunk's CRC-32 no longer matches, other clusters are tried until it does. The CRC of every combination is calculated from one CRC per cluster, so 100,000 clusters take seconds. The image data must also keep decompressing correctly.
+   - **ZIP / DOCX**: the central directory gives the position, name and CRC-32 of every entry. Clusters must have the right local header at the right position, and every entry must match its CRC-32.
+5. The result is checked again from the beginning (`validation.py`): every checksum, the exact decoded size, and no unexplained bytes.
+6. If the file cannot be completed, if two different files would both pass, or if a search limit is reached, the attempt is reported as **inconclusive** and nothing is exported. Missing bytes are never filled in.
+
+Validated files are saved as `ml_reconstructed_NNNNN` through the same checks as reports: the storage must be separate, the device must still be the scanned one, and existing files are never overwritten. The list of all classified blocks is saved as `ml_fragments_NNNNN.csv`.
+
+#### Supported types
+| Type | Classified | Reassembled | Proof |
+|---|:---:|:---:|---|
+| PNG | yes | yes | CRC-32 of every chunk, Adler-32 and exact size of the image |
+| ZIP, DOCX | yes | yes | CRC-32 of every entry, agreement with the central directory |
+| JPEG, PDF, GIF, MP3 | yes | **no** | These formats have no checksum over their contents |
+| Other FiFTy types | yes | no | Counted only |
+
+#### The FiFTy models
+- FiFTy's own program needs TensorFlow 1.x and cannot run on Python 3.9 or newer. Its published weights are therefore read with `h5py` and evaluated with NumPy. The results were compared with TensorFlow 2 on real files: all best labels were equal, and scores differed by less than 0.0001.
+- Scenario 1 (75 types) is used because it is the only one with PNG, ZIP and DOCX as separate types. There are models for 4096-byte blocks (`4096_1`, and the faster `4096_1_lighter`) and for 512-byte blocks (`512_1`).
+- **Accuracy is limited.** The paper reports about 78% for 4096-byte blocks on its own test set. In a small test for this project (72 blocks per type), all GIF blocks were recognised, but no PNG block and only 8 ZIP blocks were. PNG, ZIP and JPEG blocks usually got the label of another compressed or container format, such as PPTX or PDF. Treat labels as hints. Reconstruction does not depend on them.
+- The models are not included and never downloaded by the application. Source, checksums and license (Apache-2.0): `core/ml/models/README.md`.
+
+#### Installing and using it
+```bash
+pip install -r requirements-ml.txt
+python3 -m core.ml.install_models            # or: --from /path/to/fifty (offline)
+```
+With the Debian package: `sudo apt install python3-numpy python3-h5py`, then `cd /usr/share/smartautopsy && python3 -B -m core.ml.install_models`.
+
+Tick **ML fragment analysis** before a scan and choose a model; untick it to switch the analysis off. If packages or models are missing, the scan runs normally and the reason is shown, logged and reported. **Stop** ends the scan and the analysis. After the scan, **Start** and **Generate Report** become available when the analysis has ended.
+
+The **Recovery** column shows how each row was obtained: *Conventional*, *ML-assisted*, *ML inconclusive* or *ML fragment* (classified, not reassembled). **ML Results** shows the details. The audit log records whether the analysis was enabled, the model, classification totals, every attempt with its offsets, and every export with its hashes. Reports get a separate ML section (JSON schema 1.2); without the analysis they are unchanged (1.1).
+
+#### Performance
+Measured on a 16-thread desktop CPU, without a GPU:
+
+| Model | Blocks/s | MiB/s | 1 GiB takes |
+|---|---:|---:|---:|
+| 4096 | 96 | 0.37 | about 45 min |
+| 4096, faster | 184 | 0.72 | about 25 min |
+| 512 | 567 | 0.28 | about 60 min |
+
+- Extra memory: about 165 to 230 MiB while classifying, plus about 30 bytes per block.
+- The workspace holds at most 1 GiB (`SMART_AUTOPSY_ML_WORKSPACE_MIB` changes this) and always leaves 2 GiB free for recovered files. Later blocks are not analysed, and their number is reported.
+- The analysis uses half of the processor cores at low priority.
+
+#### Known limitations
+- At most one break inside a single PNG chunk or ZIP entry can be solved. A file may have any number of breaks in total, but an image or entry stored as one large unit can have only one.
+- The central directory of a ZIP must be in one piece. ZIP64, encrypted archives and compression methods other than Stored and Deflate are not supported.
+- Files must start at a 512-byte sector, and fragments must be whole blocks. File systems with clusters below 4096 bytes need the 512-byte model.
+- A file is not found if its header was overwritten, or if one of its clusters is blank, unreadable, in an incomplete block at the end of the source, or beyond the workspace limit.
+- A search is limited to 60 seconds per file. Very large ZIP entries that were stored without compression may reach it.
+- A matching checksum shows that the data is consistent. It is not proof of origin.
+- If the application is killed, the workspace folder remains in the export folder. It contains evidence data; delete it by hand.
+
 ---
 
 ## 4. Current Repository Structure
@@ -147,6 +215,7 @@ The system is structured as an extensible pipeline:
 smart_autopsy/
 ├── main.py                     # Primary entry point & initialization
 ├── requirements.txt            # Python dependencies (customtkinter, pillow, reportlab)
+├── requirements-ml.txt         # Optional dependencies (numpy, h5py)
 ├── LICENSE                     # GNU General Public License, version 3
 ├── core/
 │   ├── __init__.py             # Exports DriveScanner, FileCarver, CarvedFile
@@ -159,7 +228,16 @@ smart_autopsy/
 │   ├── version.py              # The application version
 │   ├── parsers.py              # Module 2a: Finds where each file ends
 │   ├── scanner.py              # Module 1: Device discovery & raw byte streaming
-│   └── carver.py               # Module 2: File carving engine & hashing
+│   ├── carver.py               # Module 2: File carving engine & hashing
+│   └── ml/                     # Optional ML fragment analysis (see 3.8)
+│       ├── fifty_adapter.py       # Runs the pretrained FiFTy models
+│       ├── fragment_store.py      # Disk-backed blocks and their metadata
+│       ├── fragment_classifier.py # Labels, scores and summaries
+│       ├── reconstruction.py      # Finds the order of the fragments
+│       ├── validation.py          # Final check of a reassembled file
+│       ├── pipeline.py            # Background worker, exports and results
+│       ├── install_models.py      # Installs the models (run by hand)
+│       └── models/README.md       # Model source, checksums and license
 ├── gui/
 │   ├── __init__.py             # Exports SmartAutopsyApp
 │   └── dashboard.py            # Module 3: CustomTkinter forensic dashboard
@@ -221,6 +299,7 @@ sudo /home/kali/smart_autopsy/.venv/bin/python3 main.py
 | **Module 2: File Carver** | ✅ Complete | Structural parsing, 7 file types, per-format size caps, MD5/SHA-256 calculation. |
 | **Forensic Safety Enforcement** | ✅ Complete | Write-back prevention by comparing physical backing devices. |
 | **GUI Dashboard Integration** | ✅ Complete | Dark theme CustomTkinter interface, results table, async scan threading. |
+| **ML Fragment Analysis** | ✅ Optional | FiFTy classification; reassembly of fragmented PNG, ZIP and DOCX only (see 3.8). |
 | **Logging & Error Handling** | ✅ Complete | Dual-logging to console and `smart_autopsy.log`, non-root advisory warnings. |
 | **Linux Environment Compatibility**| ✅ Complete | Resolved Kali PEP 668 virtual environment execution and `sudo` path resolution. |
 
@@ -229,7 +308,7 @@ sudo /home/kali/smart_autopsy/.venv/bin/python3 main.py
 ## 7. Upcoming Roadmap
 
 1. **Module 4: Advanced Deep Carving & Fragment Reassembly**:
-   - Smart defragmentation heuristics for fragmented media.
+   - Checksum-based reassembly of PNG, ZIP and DOCX is complete (see 3.8). Formats without checksums, such as JPEG and PDF, are not implemented.
    - Filesystem header parsing (reading partial MFT / Inode tables when present).
 2. **Module 5: Shannon Entropy & Encryption Analysis**:
    - Graph entropy across drive sectors to visualize encrypted containers vs plain unallocated space.

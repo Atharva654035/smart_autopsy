@@ -1,5 +1,7 @@
 main.py                          usr/share/smartautopsy
 core/*.py                        usr/share/smartautopsy/core
+core/ml/*.py                     usr/share/smartautopsy/core/ml
+core/ml/models/README.md         usr/share/smartautopsy/core/ml/models
 gui/*.py                         usr/share/smartautopsy/gui
 assets/logo.png                  usr/share/smartautopsy/assets
 debian/vendor/customtkinter      usr/share/smartautopsy/vendor

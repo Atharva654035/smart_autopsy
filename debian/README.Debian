@@ -16,6 +16,15 @@ The source and the export folder must be on different physical drives. If the
 image is on the same drive as your home folder, the default export folder is
 refused. Choose a folder on another drive.
 
+ML fragment analysis (optional)
+-------------------------------
+
+This option is off by default. It needs two packages and the FiFTy models,
+which are not part of this package and are never downloaded by the application:
+
+  sudo apt install python3-numpy python3-h5py
+  cd /usr/share/smartautopsy && python3 -B -m core.ml.install_models
+
 Your data
 ---------
 
@@ -24,6 +33,11 @@ The package never touches these files, including on upgrade, remove and purge:
   ~/smart_autopsy_exports                           recovered files (default)
   ~/.local/share/smart_autopsy/audit_log.jsonl      audit log
   ~/.local/state/smart_autopsy/smart_autopsy.log    runtime log
+  ~/.local/share/smart_autopsy/fifty_models         ML models, if installed
+
+During ML fragment analysis, copies of source data are kept in a folder named
+.ml_workspace_* in the export folder. It is deleted when the analysis ends. If
+the application is killed, delete it yourself.
 
 Reports are saved in the folder you choose. Delete files yourself if you no
 longer need them. The interface library also copies its fonts to ~/.fonts.

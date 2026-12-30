@@ -46,6 +46,26 @@ sudo -E $(which python3) main.py
 
 ---
 
+## 🧩 Optional: ML Fragment Analysis
+
+Conventional recovery finds files that are stored in one piece. This option also tries to reassemble **fragmented PNG, ZIP and DOCX files**. It is off by default, and the application works fully without it.
+
+```bash
+source .venv/bin/activate
+pip install -r requirements-ml.txt          # numpy and h5py; no TensorFlow, no GPU
+python3 -m core.ml.install_models           # FiFTy models, about 8 MB, checked by SHA-256
+```
+
+Then tick **ML fragment analysis** above the results table before starting a scan. The scan itself finishes as usual, and the analysis continues in the background until it is done or you press **Stop**.
+
+- It is slow: about 0.4 MiB/s (0.7 MiB/s with the faster model) on a 16-thread desktop CPU. By default at most 1 GiB of non-blank data per scan is analysed, which takes about 45 minutes.
+- Classified is not recovered. JPEG, PDF, GIF and MP3 fragments are classified but never reassembled, because these formats have no checksums that could prove the result.
+- Reassembled files are saved as `ml_reconstructed_…`, separate from conventional results.
+
+Details and limits: [PROJECT_DOCUMENTATION.md, section 3.8](PROJECT_DOCUMENTATION.md). Models and license: [core/ml/models/README.md](core/ml/models/README.md).
+
+---
+
 ## 📁 Project Structure
 
 ```
@@ -53,6 +73,7 @@ smart_autopsy/
 ├── PROJECT_DOCUMENTATION.md    # Detailed architecture & progress report
 ├── main.py                     # Application entry point & environment validation
 ├── requirements.txt            # Python dependencies
+├── requirements-ml.txt         # Optional dependencies for ML fragment analysis
 ├── LICENSE                     # GNU General Public License, version 3
 ├── core/
 │   ├── __init__.py             # Core package initializer
@@ -65,7 +86,8 @@ smart_autopsy/
 │   ├── applog.py               # Runtime log file in the user's home
 │   ├── version.py              # The application version
 │   ├── parsers.py              # Module 2a: Finds where each file ends
-│   └── carver.py               # Module 2: File carving engine, signature matching & hashing
+│   ├── carver.py               # Module 2: File carving engine, signature matching & hashing
+│   └── ml/                     # Optional ML fragment analysis and reconstruction
 ├── gui/
 │   ├── __init__.py             # GUI package initializer
 │   └── dashboard.py            # CustomTkinter dark-mode forensic dashboard
