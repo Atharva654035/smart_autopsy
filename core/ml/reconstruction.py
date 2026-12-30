@@ -10,6 +10,9 @@ own checksum then matches:
 Model predictions only decide which clusters are tried first.  They are never a
 reason to accept one, and neither is lying next to each other on the disk.
 
+A file system may use smaller clusters than the blocks that were classified, so
+a file that cannot be completed is tried again with clusters down to 512 bytes.
+
 Limits that keep the search small: at most one break inside a single PNG chunk
 or ZIP entry (any number per file), a time limit for each file, and a limit on
 alternatives.  No bytes are ever made up.  If two different files would both
@@ -23,7 +26,7 @@ import logging
 import struct
 import time
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from ..parsers import FORMAT_MAX_BYTES, MIN_FILE_BYTES
@@ -74,6 +77,7 @@ class Attempt:
     extents: Tuple[Dict[str, int], ...] = ()   # file offset, disk offset, length
     checks: Tuple[str, ...] = ()
     verified_bytes: int = 0        # how far the file could be followed
+    retry: bool = False            # smaller clusters may still give a result
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -141,31 +145,33 @@ def _shift_all(table: Any, crcs: Any) -> Any:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class _Clusters:
-    """All completely stored clusters whose offset has the same alignment.
+    """All completely stored clusters of one size whose offset has the same alignment.
 
-    A cluster has the size of a block, but its position follows the file's
+    A cluster is as large as a block or smaller.  Its position follows the file's
     header, because a partition does not have to start on the block grid.
     """
 
-    def __init__(self, store: FragmentStore, phase: int, preferred: Any) -> None:
+    def __init__(self, store: FragmentStore, size: int, phase: int, preferred: Any) -> None:
         import numpy as np
 
-        size = store.block_size
+        block = store.block_size
         offsets = np.array(store.offsets, np.int64)
-        slots = np.arange(store.count)
-        if phase:
-            joined = np.flatnonzero(np.diff(offsets) == size)
-            offsets, slots = offsets[joined], slots[joined]
+        inside = np.arange(phase, block, size)      # cluster starts within a block
+        at = (np.arange(store.count)[:, None] * block + inside).ravel()
+        first, last = at // block, (at + size - 1) // block
+        # A cluster that reaches into the next block needs that block to be adjacent.
+        whole = last < store.count
+        whole[whole] = (offsets[last[whole]] - offsets[first[whole]]
+                        == (last[whole] - first[whole]) * block)
+        at, first, last = at[whole], first[whole], last[whole]
         self.store, self.phase, self.size = store, phase, size
-        self.disk = offsets + phase                 # source offset of each cluster
-        self.at = slots * size + phase              # its position in the store
-        self.slots = slots
-        self.count = len(slots)
+        self.disk = offsets[first] + at % block     # source offset of each cluster
+        self.at = at                                # its position in the store
+        self.first, self.last = first.astype(np.int32), last.astype(np.int32)   # its slots
+        self.count = len(at)
         self.raw = np.frombuffer(store.data, np.uint8)
         self.view = memoryview(store.data)
-        self.preferred = preferred[slots]
-        if phase and self.count:
-            self.preferred = self.preferred | preferred[slots + 1]
+        self.preferred = preferred[first] | preferred[last]
         self._crcs = None
         self.refresh()
 
@@ -174,9 +180,7 @@ class _Clusters:
         import numpy as np
 
         claimed = (np.frombuffer(bytes(self.store.flags), np.uint8) & EXCLUDED) != 0
-        self.free = ~claimed[self.slots]
-        if self.phase and self.count:
-            self.free &= ~claimed[self.slots + 1]
+        self.free = ~(claimed[self.first] | claimed[self.last])
         # run[i]: how many free clusters end at i without a gap between them
         index = np.arange(self.count)
         breaks = np.ones(self.count, bool)
@@ -658,16 +662,35 @@ class Reconstructor:
         self.recovered = recovered
         self.cancelled = cancelled
         self.seconds = seconds_per_file
-        self._clusters: Dict[int, _Clusters] = {}
+        self._clusters: Dict[Tuple[int, int], _Clusters] = {}
+        self._ends: List[int] = []               # where the pieces of proven files end
+        self.sizes = [store.block_size]          # cluster sizes, in the order they are tried
+        while self.sizes[-1] > _SECTOR:
+            self.sizes.append(self.sizes[-1] // 2)
 
     # ── Shared helpers ────────────────────────────────────────────────────
 
-    def _view(self, phase: int) -> _Clusters:
-        if phase not in self._clusters:
-            if len(self._clusters) >= 2:     # each one needs memory for every block
+    def _view(self, size: int, offset: int) -> _Clusters:
+        """Return the clusters of *size* bytes that are aligned with *offset*."""
+        key = size, offset % size
+        if key not in self._clusters:
+            if len(self._clusters) >= len(self.sizes) + 1:   # each one needs memory
                 self._clusters.pop(next(iter(self._clusters))).release()
-            self._clusters[phase] = _Clusters(self.store, phase, self.preferred)
-        return self._clusters[phase]
+            self._clusters[key] = _Clusters(self.store, *key, self.preferred)
+        return self._clusters[key]
+
+    def _each_size(self, solve: Callable[[int], Attempt]) -> Attempt:
+        """Try one cluster size after the other until the outcome is clear."""
+        best = None
+        for size in self.sizes:
+            attempt = solve(size)
+            if attempt.status != INCONCLUSIVE:
+                return self._claim(attempt)
+            if best is None or attempt.verified_bytes >= best.verified_bytes:
+                best = attempt
+            if not attempt.retry:
+                break
+        return best
 
     def _limit(self) -> Callable[[], None]:
         deadline = time.monotonic() + self.seconds
@@ -703,21 +726,31 @@ class Reconstructor:
             headers = list(self.store.find_all(b"PK\x03\x04"))
             for offset in archives:
                 yield self._zip(offset, headers)
+        # Nothing more is searched, so these blocks count as accounted for too.
+        size = self.store.block_size
+        for end in self._ends:
+            slot = self.store.slot_at(end - 1)
+            if slot is not None:
+                self.store.exclude(self.store.offsets[slot], self.store.offsets[slot] + size)
 
     def _png(self, offset: int) -> Attempt:
-        clusters = self._view(offset % self.store.block_size)
-        first = clusters.find(offset)
-        if first is None:
-            return Attempt("PNG", INCONCLUSIVE, offset,
-                           "Its first cluster was not stored completely.")
-        return self._claim(
-            self._solve(_PngSearch(clusters, first, self._limit()), validate_png))
+        tick = self._limit()
+
+        def solve(size: int) -> Attempt:
+            clusters = self._view(size, offset)
+            first = clusters.find(offset)
+            if first is None:
+                return Attempt("PNG", INCONCLUSIVE, offset,
+                               "Its first cluster was not stored completely.", retry=True)
+            return self._solve(_PngSearch(clusters, first, tick), validate_png)
+
+        return self._each_size(solve)
 
     def _zip(self, end_record: int, headers: List[int]) -> Attempt:
-        def no(reason: str, start: Optional[int] = None) -> Attempt:
-            return Attempt("ZIP", INCONCLUSIVE, start, reason)
+        def no(reason: str, retry: bool = False) -> Attempt:
+            return Attempt("ZIP", INCONCLUSIVE, None, reason, retry=retry)
 
-        store, size = self.store, self.store.block_size
+        store = self.store
         record = store.read(end_record, 22)
         if record is None:
             return no(f"The archive end record at 0x{end_record:X} was not stored completely.")
@@ -743,43 +776,48 @@ class Reconstructor:
         offsets = [entry.offset for entry in entries] + [cd_offset]
         if offsets[0] or any(a >= b for a, b in zip(offsets, offsets[1:])):
             return no(f"{where} has an unsupported layout.")
-        phase = (directory_disk - cd_offset) % size
-        if phase % _SECTOR:
+        if (directory_disk - cd_offset) % _SECTOR:
             return no(f"{where} does not start at a sector boundary.")
-
-        clusters = self._view(phase)
-        by_position: Dict[int, List[int]] = {}
-        for header in headers:
-            by_position.setdefault(header % size, []).append(header)
         plan = _ZipPlan(tuple(entries), cd_offset, length, directory_disk)
         tick = self._limit()
-        attempts = []
-        for header in by_position.get(phase, ()):
-            first = clusters.find(header)
-            if first is None or header in self.recovered:
-                continue
-            search = _ZipSearch(clusters, first, tick, plan, by_position)
-            if search._names(first, 0, entries[0]):
-                attempts.append(search)
-        if not attempts:
-            return no(f"{where} has no stored beginning that matches its central directory.")
-        if len(attempts) > MAX_BRANCHES:
-            return no(f"{where} has too many possible beginnings.")
-        results = [self._solve(search, validate_zip) for search in attempts]
-        good = [item for item in results if item.status != INCONCLUSIVE]
-        if len({item.data for item in good}) > 1:
-            return no(f"{where} fits more than one beginning, so the result is ambiguous.")
-        return self._claim(good[0]) if good \
-            else max(results, key=lambda item: item.verified_bytes)
+
+        def solve(size: int) -> Attempt:
+            clusters = self._view(size, directory_disk - cd_offset)
+            by_position: Dict[int, List[int]] = {}
+            for header in headers:
+                by_position.setdefault(header % size, []).append(header)
+            attempts = []
+            for header in by_position.get(clusters.phase, ()):
+                first = clusters.find(header)
+                if first is None or header in self.recovered:
+                    continue
+                search = _ZipSearch(clusters, first, tick, plan, by_position)
+                if search._names(first, 0, entries[0]):
+                    attempts.append(search)
+            if not attempts:
+                return no(f"{where} has no stored beginning that matches its central directory.",
+                          retry=True)
+            if len(attempts) > MAX_BRANCHES:
+                return no(f"{where} has too many possible beginnings.")
+            results = [self._solve(search, validate_zip) for search in attempts]
+            good = [item for item in results if item.status != INCONCLUSIVE]
+            if len({item.data for item in good}) > 1:
+                return no(f"{where} fits more than one beginning, so the result is ambiguous.")
+            if good:
+                return good[0]
+            best = max(results, key=lambda item: item.verified_bytes)
+            return replace(best, retry=all(item.retry for item in results))
+
+        return self._each_size(solve)
 
     # ── Solving one file ──────────────────────────────────────────────────
 
     def _solve(self, search: _Search, validate: Callable[[bytes], Validation]) -> Attempt:
-        def no(reason: str) -> Attempt:
+        def no(reason: str, retry: bool = False) -> Attempt:
             return Attempt(
                 search.kind, INCONCLUSIVE, search.start, reason, search.method,
                 extents=self._extents(search.clusters, search.best, max(search.reached, 1)),
-                verified_bytes=search.reached)
+                verified_bytes=search.reached, retry=retry)
 
         try:
             search.run()
@@ -793,7 +831,7 @@ class Reconstructor:
                       "could be established.")
         if not search.solutions:
             return no(f"No stored fragment continues the file after its first "
-                      f"{search.reached:,} verified bytes.")
+                      f"{search.reached:,} verified bytes.", retry=True)
         items, length = search.solutions[0]
         data = search.assemble(items, length)
         extents = self._extents(search.clusters, items, length)
@@ -812,14 +850,17 @@ class Reconstructor:
             data, extents, result.checks, length)
 
     def _claim(self, attempt: Attempt) -> Attempt:
-        """Keep the clusters of a proven file from being used for any other."""
-        if attempt.status != INCONCLUSIVE:
-            size = self.store.block_size
-            for extent in attempt.extents:
-                whole = -(-extent["length"] // size) * size
-                self.store.exclude(extent["disk_offset"], extent["disk_offset"] + whole)
-            for clusters in self._clusters.values():
-                clusters.refresh()
+        """Keep the blocks of a proven file from being used for any other.
+
+        The block where the file ends stays available, because another file can
+        start there if the real clusters are small.
+        """
+        for extent in attempt.extents:
+            end = extent["disk_offset"] + extent["length"]
+            self.store.exclude(extent["disk_offset"], end)
+            self._ends.append(end)
+        for clusters in self._clusters.values():
+            clusters.refresh()
         return attempt
 
     @staticmethod

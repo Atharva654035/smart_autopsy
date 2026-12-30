@@ -151,6 +151,23 @@ class TestEndToEnd(PipelineCase):
         (item,) = analysis.summary["reconstructed_files"]
         self.assertEqual([tuple(part.values()) for part in item["fragments"]], pieces)
 
+    def test_scan_without_anything_to_reassemble_says_why(self):
+        image = Image(100)
+        image.put(png(3), [(20, 99)])                # in one piece: already recovered
+        path = self.folder.file("image.dd", bytes(image.data))
+        for types, expected in ((TYPES, "no start of a fragmented PNG"),
+                                (("JPG", "PNG"), "Not selected for this scan: ZIP, DOCX."),
+                                (("JPG",), "PNG, ZIP and DOCX were not selected")):
+            with self.subTest(types=types):
+                analysis = self.analysis(path, types=types)
+                self.run_scan(analysis, path)
+                self.assertEqual(analysis.summary["status"], "completed")
+                self.assertEqual(analysis.summary["reconstruction"]["attempts"], 0)
+                self.assertIn(expected, analysis.summary["message"])
+                record = ScanRecord(path, file_types=types, ml=analysis.summary)
+                self.assertIn(expected, " ".join(
+                    finding.detail for finding in diagnose(record).findings))
+
     def test_different_types_are_counted_and_listed(self):
         path = self.folder.file("image.dd", bytes(self.image().data))
         analysis = self.analysis(path)

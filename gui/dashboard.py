@@ -1054,6 +1054,8 @@ class SmartAutopsyApp(ctk.CTk):
             text += (f"  |  {summary['coverage']['blocks_analyzed']:,} fragments classified  |  "
                      f"{rebuilt['validated']:,} validated  |  "
                      f"{rebuilt['inconclusive']:,} inconclusive")
+            if not rebuilt["attempts"]:
+                text += "  |  No fragmented PNG, ZIP or DOCX found (see ML Results)"
         else:
             text += f"  |  {summary['message']}"
         self._ml_label.configure(

@@ -192,7 +192,8 @@ def diagnose(record: "ScanRecord") -> Diagnosis:
             add("ml_result", INFO, "ML fragment analysis finished",
                 f"{coverage['blocks_analyzed']:,} fragment(s) were classified. "
                 f"{rebuilt['validated']:,} file(s) were reassembled and validated; "
-                f"{rebuilt['inconclusive']:,} attempt(s) were inconclusive.")
+                f"{rebuilt['inconclusive']:,} attempt(s) were inconclusive."
+                + ("" if rebuilt["attempts"] else f" {ml['message']}"))
         else:
             add("ml_not_complete", INFO, "ML fragment analysis did not finish",
                 f"{ml['message']} Conventional recovery was not affected.",

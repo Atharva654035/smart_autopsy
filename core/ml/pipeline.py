@@ -236,7 +236,22 @@ class FragmentAnalysis:
             return COMPLETED, "No data was read, so nothing was analysed."
         self.state = RECONSTRUCTING
         self._reconstruct()
-        return COMPLETED, "The fragment analysis is complete."
+        return COMPLETED, "The fragment analysis is complete." + self._why_no_attempt()
+
+    def _why_no_attempt(self) -> str:
+        """Explain why reassembly was not tried, or return an empty string."""
+        if self._attempts:
+            return ""
+        missing = [name for name in SUPPORTED_TYPES if name not in self.file_types]
+        text = " No reassembly was attempted: "
+        if len(missing) == len(SUPPORTED_TYPES):
+            text += "PNG, ZIP and DOCX were not selected for this scan."
+        else:
+            text += ("no start of a fragmented PNG and no end of a fragmented ZIP or DOCX was "
+                     "found outside the files that were already recovered.")
+            if missing:
+                text += f" Not selected for this scan: {', '.join(missing)}."
+        return text + " Fragments of other types, such as JPEG and PDF, are only classified."
 
     def _classify(self, model: Any) -> None:
         batch = max(1, BATCH_BYTES // self._spec.block_size)

@@ -25,9 +25,13 @@ except ImportError:
 @unittest.skipIf(np is None, "numpy is not installed")
 class ReconstructionCase(unittest.TestCase):
     def attempts(self, image, preferred=None, types=("PNG", "ZIP", "DOCX"), recovered=(),
-                 cancelled=lambda: False, seconds=30.0, gaps=()):
-        """Run the engine on an image; *gaps* are unreadable (start, end) ranges."""
-        store = FragmentStore(os.path.join(TempDir(self).path, "work"), image.block, 1 << 30, 0)
+                 cancelled=lambda: False, seconds=30.0, gaps=(), block=None):
+        """Run the engine on an image; *gaps* are unreadable (start, end) ranges.
+
+        *block* is the size that the model uses, if it is not the cluster size.
+        """
+        store = FragmentStore(os.path.join(TempDir(self).path, "work"), block or image.block,
+                              1 << 30, 0)
         self.addCleanup(store.close)
         data, at = bytes(image.data), 0
         for start, end in list(gaps) + [(len(data), len(data))]:
@@ -65,6 +69,40 @@ class TestPng(ReconstructionCase):
         image = Image(200, block=512)
         expected = image.put(content, [(20, 5), (90, 99)])
         self.assert_rebuilt(self.attempts(image), content, expected)
+
+    def test_file_system_clusters_smaller_than_the_blocks(self):
+        for size in (512, 1024, 2048):
+            for phase in (0, 512, 1536):
+                for content in (png(3), archive(4), archive(5, docx=True)):
+                    with self.subTest(size=size, phase=phase, kind=content[:4]):
+                        image = Image(300 * 1024 // size, block=size, phase=phase)
+                        # Neither piece starts or ends at a multiple of 4096.
+                        middle = len(content) // 2 // size | 1
+                        expected = image.put(content, [(100 * 1024 // size + 1, middle),
+                                                       (10 * 1024 // size + 1, 999)])
+                        self.assert_rebuilt(self.attempts(image, block=4096), content, expected)
+
+    def test_small_clusters_next_to_a_rebuilt_file_stay_available(self):
+        # The end of one file and the start of the next share a 4096-byte block.
+        first, second = png(3), png(4)
+        clusters = -(-len(first) // 1024)
+        image = Image(400, block=1024)
+        expected = [image.put(first, [(201, 9), (21, 999)])]
+        expected.append(image.put(second, [(21 + clusters - 9, 7), (301, 999)]))
+        good = [item for item in self.attempts(image, block=4096) if item.status == VALIDATED]
+        self.assertEqual({item.data for item in good}, {first, second})
+        self.assertEqual({tuple(tuple(part.values()) for part in item.extents) for item in good},
+                         {tuple(pieces) for pieces in expected})
+
+    def test_piece_that_starts_in_the_last_cluster_of_a_rebuilt_file(self):
+        # The first file also fits 4096-byte clusters, but the real ones are smaller.
+        first, second = png(3), png(4)
+        image = Image(800, block=512)
+        image.put(first, [(400, 16), (80, 999)])
+        image.put(second, [(603, 9), (80 - 16 + -(-len(first) // 512), 999)])
+        good = [item.data for item in self.attempts(image, block=4096)
+                if item.status == VALIDATED]
+        self.assertEqual(set(good), {first, second})
 
     def test_partition_that_is_not_aligned_to_the_block_grid(self):
         content = png(3)

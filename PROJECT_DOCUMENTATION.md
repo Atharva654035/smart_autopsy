@@ -155,6 +155,7 @@ The carver follows a file from its header to its end, so it needs the file in on
 4. After the scan, the worker looks for PNG headers and ZIP end records and follows each file cluster by cluster:
    - **PNG**: when a chunk's CRC-32 no longer matches, other clusters are tried until it does. The CRC of every combination is calculated from one CRC per cluster, so 100,000 clusters take seconds. The image data must also keep decompressing correctly.
    - **ZIP / DOCX**: the central directory gives the position, name and CRC-32 of every entry. Clusters must have the right local header at the right position, and every entry must match its CRC-32.
+   If no PNG header and no ZIP end record is found outside the recovered files, nothing is attempted, and the result says why.
 5. The result is checked again from the beginning (`validation.py`): every checksum, the exact decoded size, and no unexplained bytes.
 6. If the file cannot be completed, if two different files would both pass, or if a search limit is reached, the attempt is reported as **inconclusive** and nothing is exported. Missing bytes are never filled in.
 
@@ -201,9 +202,9 @@ Measured on a 16-thread desktop CPU, without a GPU:
 #### Known limitations
 - At most one break inside a single PNG chunk or ZIP entry can be solved. A file may have any number of breaks in total, but an image or entry stored as one large unit can have only one.
 - The central directory of a ZIP must be in one piece. ZIP64, encrypted archives and compression methods other than Stored and Deflate are not supported.
-- Files must start at a 512-byte sector, and fragments must be whole blocks. File systems with clusters below 4096 bytes need the 512-byte model.
+- Files must start at a 512-byte sector, and fragments must be whole clusters. Clusters of 4096 bytes are tried first, then 2048, 1024 and 512 bytes, with either block size of the model. Larger clusters need no extra step.
 - A file is not found if its header was overwritten, or if one of its clusters is blank, unreadable, in an incomplete block at the end of the source, or beyond the workspace limit.
-- A search is limited to 60 seconds per file. Very large ZIP entries that were stored without compression may reach it.
+- A search is limited to 60 seconds per file, for all cluster sizes together. Very large ZIP entries that were stored without compression may reach it.
 - A matching checksum shows that the data is consistent. It is not proof of origin.
 - If the application is killed, the workspace folder remains in the export folder. It contains evidence data; delete it by hand.
 
